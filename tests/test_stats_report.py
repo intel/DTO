@@ -125,6 +125,10 @@ if r:
     check("predicted = 1 / ((1 - f) + f / s)", close(a["predicted"], 1 / (0.5 + 0.5 / s)),
           a["predicted"])
     check("limit = 1 / (1 - f)", close(a["limit"], 2.0), a["limit"])
+    check("f in calls of min_bytes and up",
+          close(a["f_offloadable"], sum(x["cpu_only_s"] for x in r["buckets"]
+                                        if x["min"] >= 65536) / 10.0) and
+          a["f_offloadable"] > 0, a)
     check("measured speedup uses median wall times", close(r["measured"]["wall"], 11 / 6.5),
           r["measured"])
     check("median CPU time", close(r["modes"]["dsa"]["cpu_s"], 6.1), r["modes"]["dsa"])
@@ -204,6 +208,9 @@ tiny_hist = [{"min": 0, "max": 63, "ops": tiny,
 r = report(write_run_dir([
     ("cpu-1", "cpu", 10.0, 10.0, [summary(1, tiny, tiny_hist)], 0),
     ("dsa-1", "dsa", 10.0, 10.0, [summary(2, tiny, tiny_hist)], 0)]))
+check("calls under min_bytes are not in the offloadable f",
+      r and r["amdahl"]["f_offloadable"] == 0 and close(r["amdahl"]["f"], 0.3),
+      r and r["amdahl"])
 check("says when f is mostly the stats clock",
       r and any("f and the limit are overstated" in n for n in r["notes"]),
       r and r["notes"])
@@ -238,7 +245,7 @@ copies = ("folio_zero_user", "clear_page_erms", "clear_huge_page", "folio_copy",
           "_copy_to_iter", "_copy_from_iter", "copy_page_to_iter",
           "copy_folio_from_iter_atomic", "copy_user_enhanced_fast_string",
           "copy_mc_enhanced_fast_string", "rep_stos_alternative", "copy_page",
-          "copy_subpage", "__memcpy")
+          "copy_subpage", "__memcpy", "__pi_memcpy")
 others = ("copy_page_range", "clear_page_dirty_for_io", "copy_process",
           "folio_copy_owner", "schedule")
 check("kernel functions that copy or zero data",

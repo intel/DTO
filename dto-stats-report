@@ -292,6 +292,15 @@ def analyze(header, runs, top):
         })
     size_notes(buckets)
     timer_note(buckets, c["mem_s"], f)
+    # The part of f in calls big enough to offload: what DSA could ever take.
+    # Also free of the stats clock's share of very short calls (timer_note).
+    min_bytes = cfg.get("min_bytes") or 65536
+    big_s = sum(b["cpu_only_s"] for b in buckets if b["min"] >= min_bytes)
+    f_big = min(ratio(big_s, c["cpu_s"]) or 0.0, 1.0) if c["cpu_s"] else None
+    amdahl["min_bytes"] = min_bytes
+    amdahl["f_offloadable"] = f_big
+    amdahl["limit_offloadable"] = (None if f_big is None or f_big >= 1
+                                   else 1 / (1 - f_big))
     buckets.sort(key=lambda b: -b["cpu_only_s"])
     res["buckets"] = sorted(buckets[:top], key=lambda b: b["min"])
     return res, m
@@ -352,7 +361,7 @@ KERNEL_COPY = re.compile(
     r"copy_(user|to_user|from_user|mc|subpage|highpage|folio)|"
     r"copy_page(?!_range)|_copy_(to|from)_iter|rep_movs|rep_stos|"
     r"clear_pages?(_erms|_rep|_orig)?$|clear_(user|subpage|huge_page|highpage|gigantic_page)|"
-    r"folio_(zero_user|copy)$|process_huge_page|^_*mem(cpy|move|set)")
+    r"folio_(zero_user|copy)$|process_huge_page|^(__pi)?_*mem(cpy|move|set)")
 
 
 def is_libc(path):
@@ -667,6 +676,11 @@ def print_report(d, header, res, prof):
         print(f"    measured speedup, CPU time                     "
               f"{fmt_x(res['measured']['cpu']):>8}")
         print(f"    limit if mem* took no time, 1 / (1 - f)        {fmt_x(a['limit']):>8}")
+        if a.get("f_offloadable") is not None:
+            big = f"calls of {fmt_size(a['min_bytes'])} and up (min_bytes)"
+            print(f"    f in {big + ':':41} {fmt_pct(a['f_offloadable']):>8}")
+            print(f"    limit if those took no time                    "
+                  f"{fmt_x(a['limit_offloadable']):>8}")
 
     if res.get("ops"):
         print()

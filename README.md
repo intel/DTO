@@ -230,6 +230,8 @@ DTO stats run: app-stats
     measured speedup, wall time                       1.20x
     measured speedup, CPU time                        1.20x
     limit if mem* took no time, 1 / (1 - f)           1.90x
+    f in calls of 64K and up (min_bytes):             47.4%
+    limit if those took no time                       1.90x
 
   per operation       calls       bytes   avg size   CPU only   with DSA  speedup  on DSA       f
   memcpy             20.00k     4.9 GiB  256.0 KiB  596.44 ms  180.24 ms    3.31x   99.4%   36.1%
@@ -276,6 +278,9 @@ a benchmark that runs for a fixed time does (speedups are then per byte). The
 perf profile splits each run's CPU time into copies, memset, memcmp, CRC,
 kernel copies, DTO itself (here, busy-polling for completions) and the rest. It
 also counts mem\* calls DTO cannot intercept, such as those made inside libc.
+DTO reads the clock around every call, so in a program with many very short
+calls f includes the clock's own time; the report says when that is so, and
+also gives f for the calls of `min_bytes` and up, the share DSA could take.
 A stats run also sets `DTO_STATS_INTERVAL_MS=100` unless you give
 `--stats-interval`: a process that ends without running exit handlers
 (`_exit()`, as Python's multiprocessing workers and `dash` do, `exec`, or a
