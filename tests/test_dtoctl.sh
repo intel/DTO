@@ -176,6 +176,26 @@ else
     echo "PASS: no directory is made for it"
 fi
 
+# udev is waited for before each run, without libdto, where there is a udevadm
+mkdir -p "$TMP/bin"
+printf '#!/bin/sh\necho "$* preload=$LD_PRELOAD" >>"%s/udevadm.log"\n' "$TMP" >"$TMP/bin/udevadm"
+chmod +x "$TMP/bin/udevadm"
+OLDPATH=$PATH
+PATH="$TMP/bin:$PATH"
+run "$DTOCTL" -l "$LIB" --stats-run="$TMP/settle" --repeat 2 true
+PATH=$OLDPATH
+if [ "$(grep -c '^settle --timeout=30 preload=$' "$TMP/udevadm.log" 2>/dev/null)" = 4 ]; then
+    echo "PASS: udev is settled before each of the 4 runs, without libdto"
+else
+    fail "udev is settled before each of the 4 runs, without libdto"
+fi
+mkdir -p "$TMP/nobin"
+OLDPATH=$PATH
+PATH="$TMP/nobin"
+run "$DTOCTL" -l "$LIB" --stats-run="$TMP/nosettle" /bin/true
+PATH=$OLDPATH
+has "a stats run where there is no udevadm still runs" "run dsa-1"
+
 # dash leaves with _exit(), skipping DTO's summary, so end in a program that exits
 run "$DTOCTL" -l "$LIB" --stats-run="$TMP/run" --repeat 2 \
     sh -c 'echo "env $DTO_USESTDC_CALLS ${DTO_STATS_FILE##*/} $DTO_STATS_FORMAT"; exec true'

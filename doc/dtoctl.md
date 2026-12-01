@@ -270,6 +270,12 @@ predicted speedup
 limit
 :   1 / (1 - f), the speedup if the mem\* calls took no time at all.
 
+Before each run **dtoctl** waits for udev to be idle (`udevadm settle`, for up
+to 30 seconds, where there is a **udevadm**).  Each work queue a process
+opens makes a device, so a DSA run of many processes leaves udev at work for
+seconds after it ends; unless waited for, that work would be charged to the
+CPU-only run that follows.  The wait is not part of any run's time.
+
 It also lists each operation and the sizes with the most time, CPU-only and
 with DSA, and notes where DSA lost, where the runs differed, and why no call
 may have reached DSA.  With `--perf` it divides each run's CPU time into

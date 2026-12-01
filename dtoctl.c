@@ -16,6 +16,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <libgen.h>
 #include <limits.h>
 #include <signal.h>
@@ -75,6 +76,7 @@ enum {
 /* DTO_STATS_INTERVAL_MS for --stats-run unless one is given; dto-stats-report
  * knows this value, to leave it out of the settings it prints */
 #define STATS_RUN_INTERVAL_MS	"100"
+#define UDEV_SETTLE_TIMEOUT_S	"30"
 
 struct opts {
 	int idx;
@@ -1061,6 +1063,42 @@ static double seconds(struct timeval tv)
 }
 
 /*
+ * Wait for udev to finish with the last run.  Each work queue a process opens
+ * makes a device, so a DSA run of many processes leaves udev busy for seconds
+ * after it ends, and that would slow the start of the next run.  Not timed, and
+ * skipped where there is no udevadm.
+ */
+static void settle_udev(void)
+{
+	static bool missing;
+	int status, null;
+	pid_t pid;
+
+	if (missing)
+		return;
+	pid = fork();
+	if (pid == 0) {
+		restore_preload();
+		null = open("/dev/null", O_WRONLY);
+		if (null >= 0) {
+			dup2(null, STDOUT_FILENO);
+			dup2(null, STDERR_FILENO);
+		}
+		execlp("udevadm", "udevadm", "settle", "--timeout=" UDEV_SETTLE_TIMEOUT_S,
+		       (char *)NULL);
+		_exit(EXIT_ENOENT);
+	}
+	if (pid < 0)
+		return;
+	while (waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR)
+			return;
+	}
+	if (WIFEXITED(status) && WEXITSTATUS(status) == EXIT_ENOENT)
+		missing = true;
+}
+
+/*
  * One run of the program for --stats-run, under perf if perf_argv is set.
  * Appends what happened to runs.jsonl.  Returns 0 if the program succeeded,
  * else the status for dtoctl to exit with.
@@ -1087,6 +1125,7 @@ static int stats_run_one(FILE *runs, const char *dir, const struct run_mode *mod
 		argv = perf_argv;
 	}
 	fprintf(stderr, "dtoctl: run %s\n", name);
+	settle_udev();
 
 	/* as system() does: Ctrl-C and Ctrl-\ stop the program, not dtoctl */
 	sigemptyset(&block);
