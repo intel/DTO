@@ -2242,6 +2242,17 @@ static int init_dto(void)
 
 static void cleanup_dto(void)
 {
+#ifdef DTO_STATS_SUPPORT
+	/* Before the portals go: a thread still in a mem* call when the
+	 * process exits faults on an unmapped portal, and the stats of the
+	 * run should be written by then. */
+	if (collect_stats) {
+		stats_shutdown = true;
+		stats_stop_sampler();
+		print_stats();
+	}
+        restore_sigint_handler();
+#endif
 	// unmap and close wq portal
 	for (int i = 0; i < num_wqs; i++) {
 		if (wqs[i].wq_mmapped) {
@@ -2250,14 +2261,6 @@ static void cleanup_dto(void)
 		}
 		close(wqs[i].wq_fd);
 	}
-#ifdef DTO_STATS_SUPPORT
-	if (collect_stats) {
-		stats_shutdown = true;
-		stats_stop_sampler();
-		print_stats();
-	}
-        restore_sigint_handler();
-#endif
         if (log_fd != -1)
                 close(log_fd);
 	if (stats_fd != -1) {
