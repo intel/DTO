@@ -149,6 +149,7 @@ run "$DTOCTL" -l "$LIB" --dry-run --stats-run=out --repeat 2 --perf=/usr/bin/per
 status "stats run dry-run succeeds" 0
 has "stats run collects stats" "^DTO_COLLECT_STATS=1  # option\$"
 has "stats run collects JSON" "^DTO_STATS_FORMAT=json  # option\$"
+has "stats run writes interval records" "^DTO_STATS_INTERVAL_MS=100  # option\$"
 has "first run is CPU-only" \
     "^run cpu-1: DTO_USESTDC_CALLS=1 DTO_STATS_FILE=out/cpu-1.jsonl prog 'a b'\$"
 has "second run uses DSA" \
@@ -161,6 +162,19 @@ has "the report comes last" "^report: dto-stats-report out\$"
 
 run "$DTOCTL" -l "$LIB" --dry-run --stats-run
 status "--stats-run needs a program, even with --dry-run" 64
+
+run "$DTOCTL" -l "$LIB" --dry-run --stats-run=out --stats-interval 50 prog
+has "--stats-interval replaces the stats run's default" "^DTO_STATS_INTERVAL_MS=50  # option\$"
+
+# "--stats-run DIR prog" takes DIR for the program
+run sh -c 'cd "$1" && shift && exec "$@"' sh "$TMP" "$DTOCTL" -l "$LIB" --stats-run nosuchdir true
+status "a stats run of a program that is not there fails at once" 127
+has "and says how to give the directory" "cannot find program 'nosuchdir' .*--stats-run=DIR"
+if ls -d "$TMP"/dto-stats-* >/dev/null 2>&1; then
+    fail "no directory is made for it"
+else
+    echo "PASS: no directory is made for it"
+fi
 
 # dash leaves with _exit(), skipping DTO's summary, so end in a program that exits
 run "$DTOCTL" -l "$LIB" --stats-run="$TMP/run" --repeat 2 \

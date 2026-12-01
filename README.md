@@ -228,6 +228,7 @@ DTO stats run: app-stats
     s, mem* speedup with DSA (time per byte)          1.59x
     predicted speedup, 1 / ((1 - f) + f / s)          1.21x
     measured speedup, wall time                       1.20x
+    measured speedup, CPU time                        1.20x
     limit if mem* took no time, 1 / (1 - f)           1.90x
 
   per operation       calls       bytes   avg size   CPU only   with DSA  speedup  on DSA       f
@@ -275,6 +276,11 @@ a benchmark that runs for a fixed time does (speedups are then per byte). The
 perf profile splits each run's CPU time into copies, memset, memcmp, CRC,
 kernel copies, DTO itself (here, busy-polling for completions) and the rest. It
 also counts mem\* calls DTO cannot intercept, such as those made inside libc.
+A stats run also sets `DTO_STATS_INTERVAL_MS=100` unless you give
+`--stats-interval`: a process that ends without running exit handlers
+(`_exit()`, as Python's multiprocessing workers and `dash` do, `exec`, or a
+signal) writes no summary, and the report then counts its calls from its
+interval records and says so.
 Run `dto-stats-report app-stats` again at any time, or with `--json` for the
 numbers. Amdahl's estimate assumes the program keeps its CPUs busy; one that
 waits for I/O gains less in wall time.

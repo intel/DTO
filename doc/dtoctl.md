@@ -199,7 +199,10 @@ Stats run
     default is a new `dto-stats-<date>-<time>` in the current directory.
     Give _DIR_ with `=`: `--stats-run=out`.  The other options apply to every
     run; `--stdc-only`, `--stats-file` and `--stats-format` cannot be used,
-    since each run sets them.
+    since each run sets them.  Unless `--stats-interval` is given, interval
+    records are written every 100 ms (**DTO_STATS_INTERVAL_MS=100**): the
+    report counts a process that ended without a summary (`_exit()`, `exec`,
+    a signal) from them.
 
 \--repeat=_N_
 :   With `--stats-run`, run each way _N_ times, alternating; the report takes

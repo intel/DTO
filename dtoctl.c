@@ -72,6 +72,10 @@ enum {
 /* --repeat limit, to catch typos before hours of runs */
 #define REPEAT_MAX		1000
 
+/* DTO_STATS_INTERVAL_MS for --stats-run unless one is given; dto-stats-report
+ * knows this value, to leave it out of the settings it prints */
+#define STATS_RUN_INTERVAL_MS	"100"
+
 struct opts {
 	int idx;
 	char *exename;
@@ -566,6 +570,11 @@ static void setup_dto_environ(struct opts *opts)
 		set_option_var("DTO_STATS_FORMAT", "json");
 	if (opts->stats_interval)
 		set_option_var("DTO_STATS_INTERVAL_MS", opts->stats_interval);
+	/* A process that ends without running exit handlers (_exit, exec, a
+	 * signal) writes no summary; with interval records dto-stats-report
+	 * can still count what it did. */
+	else if (opts->stats_run && getenv("DTO_STATS_INTERVAL_MS") == NULL)
+		set_option_var("DTO_STATS_INTERVAL_MS", STATS_RUN_INTERVAL_MS);
 
 	/* flag options: only set when explicitly specified */
 	if (opts->no_memcpy)
@@ -856,6 +865,13 @@ static char *self_exe(void)
 	return exe;
 }
 
+static bool is_program(const char *file)
+{
+	struct stat st;
+
+	return access(file, X_OK) == 0 && stat(file, &st) == 0 && S_ISREG(st.st_mode);
+}
+
 /* true if cmd names a program execvp() would run */
 static bool executable(const char *cmd)
 {
@@ -864,13 +880,13 @@ static bool executable(const char *cmd)
 	bool found = false;
 
 	if (strchr(cmd, '/'))
-		return access(cmd, X_OK) == 0;
+		return is_program(cmd);
 	dirs = strdup(path ? path : "/bin:/usr/bin");
 	for (dir = strtok_r(dirs, ":", &save); dir && !found;
 	     dir = strtok_r(NULL, ":", &save)) {
 		if (asprintf(&file, "%s/%s", *dir ? dir : ".", cmd) < 0)
 			break;
-		found = access(file, X_OK) == 0;
+		found = is_program(file);
 		free(file);
 	}
 	free(dirs);
@@ -1214,6 +1230,14 @@ static int stats_run(struct opts *opts, const char *lib, const char *source,
 	if (opts->perf && !executable(opts->perf)) {
 		fprintf(stderr, "dtoctl: cannot find perf '%s'\n", opts->perf);
 		exit(EXIT_DTOCTL_FAILURE);
+	}
+	/* and before making a directory: "--stats-run DIR prog" and "--perf PERF
+	 * prog" take DIR and PERF for the program */
+	if (!executable(argv[0])) {
+		fprintf(stderr, "dtoctl: cannot find program '%s' (the arguments of "
+			"--stats-run and --perf need an '=': --stats-run=DIR, "
+			"--perf=PERF)\n", argv[0]);
+		exit(EXIT_ENOENT);
 	}
 	dir = make_stats_dir(dir);
 	if (asprintf(&data, "%s/runs.jsonl", dir) < 0 ||

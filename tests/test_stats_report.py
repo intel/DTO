@@ -179,6 +179,35 @@ r = report(write_run_dir([("cpu-1", "cpu", 10.0, 10.0, [cpu_rec], 0),
 check("says a run failed", r and any("exited with status 3" in n for n in r["notes"]),
       r and r["notes"])
 
+# --- a process that left no summary is counted from its interval records ---
+def interval(pid, o):
+    return {"type": "interval", "pid": pid, "t_ms": 1.0, "dt_ms": 1.0, "ops": o,
+            "failures": {"retry": 0, "page_fault": 0, "other": 0}}
+
+
+half = ops(memcpy_cpu=(500, B_CPY // 2, 2e9))
+r = report(write_run_dir([
+    # pid 1 exits normally: its intervals repeat its summary and are not added
+    ("cpu-1", "cpu", 10.0, 10.0, [interval(1, cpu_cpy), cpu_rec,
+                                  interval(9, half), interval(9, half)], 0),
+    ("dsa-1", "dsa", 6.0, 6.0, dsa_recs, 0)]))
+check("interval records stand in for a missing summary",
+      r and close(r["ops"]["memcpy"]["cpu_only_s"], 8.0) and
+      r["ops"]["memcpy"]["calls"] == 2000, r and r["ops"]["memcpy"])
+check("and the report says so",
+      r and any("ended without a summary" in n for n in r["notes"]), r and r["notes"])
+
+# --- calls so short that their time is the stats clock's ---
+tiny = ops(memcpy_cpu=(10**8, 10**9, 3e9))
+tiny_hist = [{"min": 0, "max": 63, "ops": tiny,
+              "failures": {"retry": 0, "page_fault": 0, "other": 0}}]
+r = report(write_run_dir([
+    ("cpu-1", "cpu", 10.0, 10.0, [summary(1, tiny, tiny_hist)], 0),
+    ("dsa-1", "dsa", 10.0, 10.0, [summary(2, tiny, tiny_hist)], 0)]))
+check("says when f is mostly the stats clock",
+      r and any("f and the limit are overstated" in n for n in r["notes"]),
+      r and r["notes"])
+
 p = subprocess.run([REPORT, tempfile.mkdtemp()], capture_output=True, text=True)
 check("a directory without runs.jsonl is an error", p.returncode != 0, p.stdout)
 
@@ -204,6 +233,20 @@ want = {"memcpy/memmove": 0.4, "memset": 0.1, "memcmp": 0.1, "CRC": 0.1,
         "other user code": 0.04, "libc, unknown function": 0.01}
 check("perf samples by category", all(close(shares[k], v) for k, v in want.items()), shares)
 check("unplaced libc share", close(unknown, 0.01), unknown)
+
+copies = ("folio_zero_user", "clear_page_erms", "clear_huge_page", "folio_copy",
+          "_copy_to_iter", "_copy_from_iter", "copy_page_to_iter",
+          "copy_folio_from_iter_atomic", "copy_user_enhanced_fast_string",
+          "copy_mc_enhanced_fast_string", "rep_stos_alternative", "copy_page",
+          "copy_subpage", "__memcpy")
+others = ("copy_page_range", "clear_page_dirty_for_io", "copy_process",
+          "folio_copy_owner", "schedule")
+check("kernel functions that copy or zero data",
+      [k for k in copies if not rep.KERNEL_COPY.search(k)] == [],
+      [k for k in copies if not rep.KERNEL_COPY.search(k)])
+check("kernel functions that do not",
+      [k for k in others if rep.KERNEL_COPY.search(k)] == [],
+      [k for k in others if rep.KERNEL_COPY.search(k)])
 
 # --- libc functions by address, in this machine's libc ---
 loc = rep.LibcLocator()

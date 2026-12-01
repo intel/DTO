@@ -25,6 +25,8 @@ PATHS = ("cpu", "dsa", "dsa_failed")
 FAILS = ("retry", "page_fault", "other")
 FIELDS = ("calls", "bytes", "ns")
 MODES = ("cpu", "dsa")
+SHORT_CALL_US = 0.1     # see timer_note
+STATS_RUN_INTERVAL_MS = "100"  # what dtoctl --stats-run sets by default
 
 notes = []
 
@@ -89,7 +91,8 @@ class RunStats:
             for b in s.get("histogram", []):
                 key = (b["min"], b.get("max"))
                 add_ops(self.hist.setdefault(key, zero_ops()), b.get("ops", {}), scale)
-            self.configs.append(s.get("config", {}))
+            if s.get("config"):
+                self.configs.append(s["config"])
             self.processes += scale
 
     def op_total(self, op, field, paths=PATHS):
@@ -99,12 +102,36 @@ class RunStats:
         return sum(self.op_total(op, field, paths) for op in OPS)
 
 
+def run_summaries(path):
+    """A run's stats, one summary per process, and how many of them were put
+    together from interval records: a process that ends without running exit
+    handlers (_exit, exec, a signal) writes no summary, but its interval
+    records, up to the last one written, hold its totals."""
+    recs = load_jsonl(path)
+    summaries = [s for s in recs if s.get("type") == "summary"]
+    done = {s.get("pid") for s in summaries}
+    partial = {}
+    for r in recs:
+        if r.get("type") != "interval" or r.get("pid") in done:
+            continue
+        p = partial.setdefault(r.get("pid"), {
+            "type": "summary", "pid": r.get("pid"), "from_intervals": True,
+            "totals": zero_ops(), "failures": dict.fromkeys(FAILS, 0),
+            "histogram": []})
+        add_ops(p["totals"], r.get("ops", {}))
+        for k in FAILS:
+            p["failures"][k] += r.get("failures", {}).get(k, 0)
+    partial = [p for p in partial.values()
+               if any(v["calls"] for paths in p["totals"].values() for v in paths.values())]
+    return summaries + partial, len(partial)
+
+
 def load_dir(d):
     recs = load_jsonl(os.path.join(d, "runs.jsonl"))
     if not recs or recs[0].get("type") != "stats_run":
         sys.exit(f"dto-stats-report: {d} has no runs.jsonl from dtoctl --stats-run")
     header, runs = recs[0], [r for r in recs[1:] if r.get("type") == "run"]
-    no_file, no_summary = [], []
+    no_file, no_summary, partial = [], [], {}
     for r in runs:
         if r.get("exit_status", 0) or "signal" in r:
             how = (f"was killed by signal {r['signal']}" if "signal" in r
@@ -115,7 +142,9 @@ def load_dir(d):
             else:
                 note(f"run {r['name']} {how}; later runs did not happen")
         path = os.path.join(d, r["stats"])
-        r["summaries"] = [s for s in load_jsonl(path) if s.get("type") == "summary"]
+        r["summaries"], n = run_summaries(path)
+        if n:
+            partial[r["name"]] = n
         if not r["summaries"] and r.get("exit_status") == 0:
             (no_summary if os.path.exists(path) else no_file).append(r["name"])
     if no_file:
@@ -125,6 +154,13 @@ def load_dir(d):
     if no_summary:
         note(f"DTO stats from {runs_list(no_summary)} have no summary: did the "
              "program end without running exit handlers (_exit, or a signal)?")
+    if partial:
+        n = max(partial.values())
+        note(f"{'a process' if n == 1 else f'up to {n} processes'} in "
+             f"{runs_list(sorted(partial))} ended without a summary (_exit, exec, or "
+             "a signal): their calls are counted from their interval records, so "
+             "what they did after the last one is missing, and so are they from "
+             "the per-size table")
     return header, runs
 
 
@@ -255,6 +291,7 @@ def analyze(header, runs, top):
             "cpu_only_s": tot(ch, "ns") / 1e9,
         })
     size_notes(buckets)
+    timer_note(buckets, c["mem_s"], f)
     buckets.sort(key=lambda b: -b["cpu_only_s"])
     res["buckets"] = sorted(buckets[:top], key=lambda b: b["min"])
     return res, m
@@ -282,6 +319,19 @@ def size_notes(buckets):
              "see the per-size table")
 
 
+def timer_note(buckets, mem_s, f):
+    """DTO reads the clock before and after each call, and about one clock
+    read (some 20 ns) falls inside the time it records, so the time of very
+    short calls is mostly the clock's."""
+    short = sum(b["cpu_only_s"] for b in buckets
+                if b["cpu_only_us"] is not None and b["cpu_only_us"] < SHORT_CALL_US)
+    if mem_s and f and f >= 0.01 and short / mem_s > 0.2:
+        note(f"{short / mem_s:.0%} of the CPU-only run's mem* time is in calls that "
+             f"average under {SHORT_CALL_US * 1e3:.0f} ns, which is mostly the clock "
+             "DTO's stats read around each call: f and the limit are overstated, "
+             "and those calls are too short for DSA anyway")
+
+
 # ---- perf ------------------------------------------------------------------
 
 CATEGORIES = ("memcpy/memmove", "memset", "memcmp", "CRC", "kernel copy/clear",
@@ -294,8 +344,15 @@ USER_PATTERNS = (
     ("memcpy/memmove", re.compile(r"mem(cpy|move|pcpy)")),
     ("CRC", re.compile(r"crc", re.I)),
 )
-KERNEL_COPY = re.compile(r"copy_(user|to_user|from_user|page|mc)|rep_movs|rep_stos|"
-                         r"clear_(page|user)|^_*mem(cpy|move|set)")
+# data copied or zeroed by the kernel: read/write and pipes (copy_user, the
+# iov_iter copies), process_vm_readv, page faults and THP (clear_page,
+# folio_zero_user), COW and migration (copy_page, folio_copy). Not page-table
+# or flag functions such as copy_page_range and clear_page_dirty_for_io.
+KERNEL_COPY = re.compile(
+    r"copy_(user|to_user|from_user|mc|subpage|highpage|folio)|"
+    r"copy_page(?!_range)|_copy_(to|from)_iter|rep_movs|rep_stos|"
+    r"clear_pages?(_erms|_rep|_orig)?$|clear_(user|subpage|huge_page|highpage|gigantic_page)|"
+    r"folio_(zero_user|copy)$|process_huge_page|^_*mem(cpy|move|set)")
 
 
 def is_libc(path):
@@ -548,9 +605,11 @@ def fmt_s(s):
 
 def fmt_range(r):
     lo, hi = fmt_s(r[0]).split(), fmt_s(r[1]).split()
+    # four digits each, to fit the column
+    lo[0], hi[0] = f"{float(lo[0]):.4g}", f"{float(hi[0]):.4g}"
     if lo[1] == hi[1]:
         return f"{lo[0]}-{hi[0]} {hi[1]}"
-    return f"{fmt_s(r[0])}-{fmt_s(r[1])}"
+    return f"{lo[0]} {lo[1]}-{hi[0]} {hi[1]}"
 
 
 def fmt_x(x):
@@ -566,7 +625,8 @@ def print_report(d, header, res, prof):
     print(f"  command: {' '.join(res['command'])}")
     print(f"  library: {res['library']}   host: {res['host']}")
     env = " ".join(f"{k}={v}" for k, v in sorted(res["env"].items())
-                   if k not in ("DTO_COLLECT_STATS", "DTO_STATS_FORMAT"))
+                   if k not in ("DTO_COLLECT_STATS", "DTO_STATS_FORMAT")
+                   and (k, v) != ("DTO_STATS_INTERVAL_MS", STATS_RUN_INTERVAL_MS))
     if env:
         print(f"  settings: {env}")
     modes = res["modes"]
@@ -595,7 +655,7 @@ def print_report(d, header, res, prof):
               f"{fmt_x(ratio(out['cpu'], out['dsa']) if out['dsa'] > 0 else None):>10}")
         if c["runs"] > 1 or dm["runs"] > 1:
             print(f"  {'wall time, min-max':28}{fmt_range(c['wall_range']):>15}"
-                  f"{fmt_range(dm['wall_range']):>15}")
+                  f" {fmt_range(dm['wall_range']):>14}")
         a = res["amdahl"]
         print()
         print("  Amdahl's law")
@@ -604,6 +664,8 @@ def print_report(d, header, res, prof):
         print(f"    predicted speedup, 1 / ((1 - f) + f / s)       {fmt_x(a['predicted']):>8}")
         print(f"    measured speedup, wall time                    "
               f"{fmt_x(res['measured']['wall']):>8}")
+        print(f"    measured speedup, CPU time                     "
+              f"{fmt_x(res['measured']['cpu']):>8}")
         print(f"    limit if mem* took no time, 1 / (1 - f)        {fmt_x(a['limit']):>8}")
 
     if res.get("ops"):
