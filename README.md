@@ -137,6 +137,18 @@ and spreads them. That is the call for a buffer larger than
 large enough to be worth several devices: both calls are meant for large
 copies, tens of MB and up.
 
+What a spread copy gains depends on how many devices the work queues are on,
+not on how many engines each has. One engine already copies at its device's
+full rate, so more engines in a work queue's group do not speed up a copy
+whose pages are present; they help when the destination takes page faults,
+which the engines then wait for in parallel. Put the work queues on several
+devices of the buffers' NUMA node. Operations that should not wait for a large
+copy need engines the copy cannot occupy, which means a work queue in another
+group and, today, another process: DTO uses one list of work queues for
+everything a process submits. Do not give concurrent operations the same
+destination: descriptors that write the same memory at the same time run
+orders of magnitude slower.
+
 Explicit submits are not subject to `DTO_MIN_BYTES`: the caller decides what to
 offload. `DTO_SUBMIT_BOF` makes the device wait for page faults to be
 resolved when the work queue is configured with block-on-fault
