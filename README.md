@@ -141,6 +141,16 @@ Programs that only use this API, and must not have their own large libc copies
 sent to DSA, can link `libdto_explicit` instead: the same library without the
 memcpy/memset/memmove/memcmp interposers (`-ldto_explicit`, or
 `DTO::dto_explicit` from CMake).
+
+Both libraries initialize when they are loaded: they read the `DTO_*`
+environment variables and open the work queues before `main()` runs.
+`libdto_explicit_deferred` (`DTO::dto_explicit_deferred`) is `libdto_explicit`
+without that. It does nothing until the program calls `dto_initialize()`
+(`dto_deferred_init.h`), which initializes once, also when several threads
+call it together, and returns nonzero when DTO can offload. Until then every
+submit returns `DTO_ASYNC_FALLBACK`. Use it when the program must decide
+whether and when DTO touches the devices: after it has prepared the
+environment or the work queues, or never, when nothing is to be offloaded.
 ## Using dtoctl
 
 Setting `LD_PRELOAD` and exporting the `DTO_*` environment variables by hand is
@@ -227,6 +237,7 @@ The accel-config and libnuma dependencies are optional and can be disabled at co
 | `DTO_STATIC_ACCEL_CONFIG` | `OFF` | Statically link libaccel-config into libdto.so instead of depending on the shared library at runtime. Requires `libaccel-config.a` to be installed. |
 | `DTO_STATIC_NUMA` | `OFF` | Statically link libnuma into libdto.so instead of depending on the shared library at runtime. Requires a `libnuma.a` compiled with `-fPIC`. |
 | `DTO_BUILD_EXPLICIT` | `ON` | Also build `libdto_explicit`, the explicit API (`dto.h`) without the libc interposers. |
+| `DTO_BUILD_EXPLICIT_DEFERRED` | as `DTO_BUILD_EXPLICIT` | Also build `libdto_explicit_deferred`: `libdto_explicit` that initializes when the program calls `dto_initialize()` instead of when it is loaded. |
 | `DTO_BUILD_TESTS` | `ON` (`OFF` as a subproject) | Build the test suite (see [TESTING.md](TESTING.md)). |
 | `DTO_BUILD_TEST_APPS` | `ON` (`OFF` as a subproject) | Build the `dto-test` and `dto-test-wodto` applications. |
 

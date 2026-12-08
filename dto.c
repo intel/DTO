@@ -18,6 +18,7 @@
 #include <linux/idxd.h>
 
 #include "dto.h"
+#include "dto_deferred_init.h"
 #include <x86intrin.h>
 #include <sched.h>
 #include <sys/stat.h>
@@ -277,8 +278,18 @@ static atomic_ullong lat_counter[HIST_NO_BUCKETS][MAX_STAT_GROUP][MAX_MEMOP];
 static atomic_int fail_counter[HIST_NO_BUCKETS][MAX_FAILURES];
 #endif
 
-/* call initialize/cleanup functions when library is loaded/unloaded */
+#if defined(DTO_DEFER_INIT) && !defined(DTO_NO_LIBC_INTERPOSE)
+#error "DTO_DEFER_INIT requires DTO_NO_LIBC_INTERPOSE: the libc interposers rely on initialization at load time"
+#endif
+
+/* Call the initialize/cleanup functions when the library is loaded/unloaded.
+ * With DTO_DEFER_INIT nothing happens at load time: dto_initialize() (see
+ * dto_deferred_init.h) initializes on its first call. */
+#ifdef DTO_DEFER_INIT
+static int init_dto(void);
+#else
 static int init_dto(void) __attribute__((constructor));
+#endif
 static void cleanup_dto(void) __attribute__((destructor));
 
 static int waitpkg_support;
@@ -2547,6 +2558,20 @@ __attribute__((visibility("default")))
 int dto_wait_blocks(void)
 {
 	return 0;
+}
+
+__attribute__((visibility("default")))
+int dto_initialize(void)
+{
+	if (!dto_initialized) {
+		/* Does the work for the first caller only. A caller that
+		 * arrives while it runs gets DTO_INITIALIZING straight back
+		 * and waits here for it to finish. */
+		init_dto();
+		while (!dto_initialized)
+			sched_yield();
+	}
+	return !use_std_lib_calls && num_wqs > 0;
 }
 
 __attribute__((visibility("default")))

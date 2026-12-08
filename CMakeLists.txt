@@ -38,6 +38,11 @@ option(DTO_STATIC_NUMA "Statically link numa into libdto.so (requires PIC-compil
 # and must not have every large libc copy in the process sent to DSA.
 option(DTO_BUILD_EXPLICIT "Also build libdto_explicit, without libc interposition" ON)
 
+# libdto_explicit_deferred is libdto_explicit without initialization at load
+# time: nothing is read or opened until the program calls dto_initialize()
+# (dto_deferred_init.h).
+option(DTO_BUILD_EXPLICIT_DEFERRED "Also build libdto_explicit_deferred, which initializes on dto_initialize()" ${DTO_BUILD_EXPLICIT})
+
 # Build the shared library
 add_library(dto SHARED dto.c)
 add_library(DTO::dto ALIAS dto)
@@ -47,6 +52,13 @@ if(DTO_BUILD_EXPLICIT)
     add_library(DTO::dto_explicit ALIAS dto_explicit)
     target_compile_definitions(dto_explicit PRIVATE DTO_NO_LIBC_INTERPOSE)
     list(APPEND DTO_LIBRARIES dto_explicit)
+endif()
+if(DTO_BUILD_EXPLICIT_DEFERRED)
+    add_library(dto_explicit_deferred SHARED dto.c)
+    add_library(DTO::dto_explicit_deferred ALIAS dto_explicit_deferred)
+    target_compile_definitions(dto_explicit_deferred PRIVATE
+        DTO_NO_LIBC_INTERPOSE DTO_DEFER_INIT)
+    list(APPEND DTO_LIBRARIES dto_explicit_deferred)
 endif()
 
 foreach(lib ${DTO_LIBRARIES})
@@ -213,6 +225,21 @@ if(DTO_BUILD_TESTS)
             TIMEOUT 120
         )
     endif()
+    # Deferred initialization: nothing happens until dto_initialize().
+    if(DTO_BUILD_EXPLICIT_DEFERRED)
+        add_executable(dto-test-deferred-init tests/test_deferred_init.c)
+        target_link_libraries(dto-test-deferred-init PRIVATE DTO::dto_explicit_deferred pthread)
+        add_test(NAME deferred_init COMMAND dto-test-deferred-init)
+        # the same with offload turned off, which needs no DSA hardware
+        add_test(NAME deferred_init_cpu COMMAND dto-test-deferred-init)
+        set_tests_properties(deferred_init deferred_init_cpu PROPERTIES
+            LABELS "functional"
+            TIMEOUT 60
+        )
+        set_tests_properties(deferred_init_cpu PROPERTIES
+            ENVIRONMENT "DTO_USESTDC_CALLS=1")
+    endif()
+
     # dtoctl option handling and environment setup (no DSA hardware needed)
     add_test(NAME dtoctl
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dtoctl.sh
@@ -324,7 +351,7 @@ if(DTO_BUILD_TESTS)
     endif()
 endif()
 
-install(FILES dto.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES dto.h dto_deferred_init.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
 # Install and export the libraries
 install(TARGETS ${DTO_LIBRARIES}
