@@ -126,6 +126,17 @@ A batch is built with `dto_batch_create`, `dto_batch_add_*` and
 `dto_batch_submit`; `dto_batch_poll` redoes on the CPU anything the device
 could not finish, so once it returns `DTO_ASYNC_DONE` every result is valid.
 
+One engine works through the operations of a batch descriptor one after
+another. `dto_batch_submit_spread` submits a batch's operations as descriptors
+of their own instead, spread over the work queues DTO uses, so that several
+devices work on them at once; the batch is polled and read the same way.
+`dto_submit_memcpy_split` uses it for one large copy: it cuts the copy into
+parts no larger than a work queue's `max_transfer_size` (16 MB by default)
+and spreads them. That is the call for a buffer larger than
+`max_transfer_size`, which `dto_submit_memcpy` does not take, and for one
+large enough to be worth several devices: both calls are meant for large
+copies, tens of MB and up.
+
 Explicit submits are not subject to `DTO_MIN_BYTES`: the caller decides what to
 offload. `DTO_SUBMIT_BOF` makes the device wait for page faults to be
 resolved when the work queue is configured with block-on-fault

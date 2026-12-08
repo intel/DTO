@@ -1000,6 +1000,10 @@ static int test_async_bad_args(void)
 
 /* ---- Batches ---- */
 
+/* How the batch tests submit: as one batch descriptor, or (the spread tests
+ * below rerun some of them this way) as a descriptor per operation. */
+static int (*submit_fn)(dto_batch *) = dto_batch_submit;
+
 static int test_batch_limits(void)
 {
 	dto_batch *b = dto_batch_create(DTO_BATCH_MAX + 5);
@@ -1010,8 +1014,11 @@ static int test_batch_limits(void)
 	clear_buf(buf, 3 * 4096);
 	/* polling a batch that was never submitted reports FAILED */
 	ASSERT_EQ(dto_batch_poll(b), DTO_ASYNC_FAILED);
-	/* an empty batch completes at once */
+	/* an empty batch completes at once, however it is submitted */
 	ASSERT_EQ(dto_batch_submit(b), DTO_ASYNC_SUBMITTED);
+	ASSERT_EQ(dto_batch_poll(b), DTO_ASYNC_DONE);
+	dto_batch_reset(b);
+	ASSERT_EQ(dto_batch_submit_spread(b), DTO_ASYNC_SUBMITTED);
 	ASSERT_EQ(dto_batch_poll(b), DTO_ASYNC_DONE);
 	/* a submitted batch takes no more operations until reset */
 	ASSERT_EQ(dto_batch_add_memfill(b, buf, 0, 64, 0), -1);
@@ -1081,7 +1088,7 @@ static int run_batch_all_ops(int nops_limit)
 		count = 1;
 	}
 
-	rc = dto_batch_submit(b);
+	rc = submit_fn(b);
 	CHECK_SUBMIT(rc);
 	if (rc != DTO_ASYNC_SUBMITTED)
 		return 0;
@@ -1187,7 +1194,7 @@ static int test_batch_repair(void)
 	ASSERT_TRUE(dto_batch_add_compare(b, cold, cmp, region, 0) == 5);
 	ASSERT_TRUE(dto_batch_add_memcpy_crc(b, cc, cold, region, 0) == 6);
 
-	rc = dto_batch_submit(b);
+	rc = submit_fn(b);
 	CHECK_SUBMIT(rc);
 	if (rc == DTO_ASYNC_SUBMITTED) {
 		ASSERT_EQ(ASYNC_WAIT(dto_batch_poll(b)), DTO_ASYNC_DONE);
@@ -1243,7 +1250,7 @@ static int test_batch_concurrent_poll(void)
 		exp[4 * page + i] = exp[i];
 
 	ASSERT_EQ(dto_batch_add_memmove(b, m + 4 * page, m, mv, 0), 0);
-	rc = dto_batch_submit(b);
+	rc = submit_fn(b);
 	CHECK_SUBMIT(rc);
 	if (rc == DTO_ASYNC_SUBMITTED) {
 		for (int i = 0; i < 2; i++) {
@@ -1305,6 +1312,160 @@ static int test_async_batch_copy(void)
 	return 0;
 }
 
+/* ---- Spread batches and split copies ---- */
+
+static int with_spread(int (*test)(void))
+{
+	int rc;
+
+	submit_fn = dto_batch_submit_spread;
+	rc = test();
+	submit_fn = dto_batch_submit;
+	return rc;
+}
+
+/* Every operation kind, page-fault repair and concurrent polling again, with
+ * each operation a descriptor of its own. */
+static int test_spread_all_ops(void)
+{
+	return with_spread(test_batch_all_ops);
+}
+
+static int test_spread_repair(void)
+{
+	return with_spread(test_batch_repair);
+}
+
+static int test_spread_concurrent_poll(void)
+{
+	return with_spread(test_batch_concurrent_poll);
+}
+
+/* More operations than the work queues hold at once. Whatever share of them
+ * the device takes, the ones it did not are done on the CPU and say so. */
+static int test_spread_many(void)
+{
+	enum { COUNT = DTO_BATCH_MAX };
+	const size_t part = 64 * 1024, n = (size_t)COUNT * part;
+	uint8_t *src = malloc(n), *dst = malloc(n);
+	dto_batch *b = dto_batch_create(COUNT);
+	int rc, by_device = 0, by_cpu = 0;
+
+	ASSERT_TRUE(src && dst && b);
+	fill_pattern(src, n);
+	clear_buf(dst, n);
+	for (int i = 0; i < COUNT; i++)
+		ASSERT_EQ(dto_batch_add_memmove(b, dst + (size_t)i * part,
+						src + (size_t)i * part, part, 0), i);
+	rc = dto_batch_submit_spread(b);
+	CHECK_SUBMIT(rc);
+	if (rc == DTO_ASYNC_SUBMITTED) {
+		dto_batch_wait(b);
+		ASSERT_EQ(ASYNC_WAIT(dto_batch_poll(b)), DTO_ASYNC_DONE);
+		for (int i = 0; i < COUNT; i++) {
+			int status = dto_batch_status(b, i);
+
+			by_device += status == 1;
+			by_cpu += status == DTO_BATCH_NOT_SUBMITTED;
+		}
+		/* faulted-in buffers: nothing the device took fails */
+		ASSERT_EQ(by_device + by_cpu, COUNT);
+		ASSERT_TRUE(by_device > 0);
+	} else {
+		/* nothing in flight: the batch can be polled and reset */
+		ASSERT_EQ(dto_batch_poll(b), DTO_ASYNC_FAILED);
+		memcpy(dst, src, n);
+	}
+	ASSERT_TRUE(verify_equal(dst, src, n));
+	dto_batch_destroy(b);
+	free(src);
+	free(dst);
+	return 0;
+}
+
+static int check_split_copy(size_t n, size_t chunk, int cap,
+			    unsigned int flags)
+{
+	const size_t max = dto_max_transfer_size();
+	uint8_t *src = malloc(n), *dst = malloc(n);
+	dto_batch *b = dto_batch_create(cap);
+	int rc;
+
+	ASSERT_TRUE(src && dst && b);
+	fill_pattern(src, n);
+	clear_buf(dst, n);
+	rc = dto_submit_memcpy_split(b, dst, src, n, chunk, flags);
+	/* with a device, it is submitted whenever the parts fit the batch */
+	if (expect_dsa && max >= (n + (size_t)cap - 1) / (size_t)cap &&
+	    (chunk == 0 || (n + (chunk < max ? chunk : max) - 1) /
+			   (chunk < max ? chunk : max) <= (size_t)cap))
+		ASSERT_EQ(rc, DTO_ASYNC_SUBMITTED);
+	if (rc == DTO_ASYNC_SUBMITTED) {
+		const int count = dto_batch_count(b);
+		int by_device = 0;
+
+		ASSERT_TRUE(count >= 1 && count <= cap);
+		dto_batch_wait(b);
+		ASSERT_EQ(ASYNC_WAIT(dto_batch_poll(b)), DTO_ASYNC_DONE);
+		for (int i = 0; i < count; i++)
+			by_device += dto_batch_status(b, i) == 1;
+		ASSERT_TRUE(by_device > 0);
+	} else {
+		ASSERT_EQ(rc, DTO_ASYNC_FALLBACK);
+		memcpy(dst, src, n);	/* documented caller fallback */
+	}
+	ASSERT_TRUE(verify_equal(dst, src, n));
+	dto_batch_destroy(b);
+	free(src);
+	free(dst);
+	return 0;
+}
+
+static int test_split_copy(void)
+{
+	const size_t mib = 1 << 20;
+
+	ASSERT_TRUE(!expect_dsa || dto_max_transfer_size() > 0);
+	/* one part; whole parts; a short last part; a part that is not whole
+	 * pages; a chunk larger than any work queue takes; DTO's own choice
+	 * for a small, a medium and a large copy */
+	ASSERT_EQ(check_split_copy(mib, mib, 4, 0), 0);
+	ASSERT_EQ(check_split_copy(8 * mib, mib, 16, DTO_SUBMIT_CC), 0);
+	ASSERT_EQ(check_split_copy(8 * mib + 12345, mib, 16, 0), 0);
+	ASSERT_EQ(check_split_copy(3 * mib + 1, mib / 2 + 100, 16, 0), 0);
+	ASSERT_EQ(check_split_copy(8 * mib, (size_t)-1, 64, 0), 0);
+	ASSERT_EQ(check_split_copy(4096, 0, 8, 0), 0);
+	ASSERT_EQ(check_split_copy(5 * mib + 3, 0, 64, 0), 0);
+	ASSERT_EQ(check_split_copy(96 * mib, 0, 4, DTO_SUBMIT_BOF), 0);
+	return 0;
+}
+
+static int test_split_copy_args(void)
+{
+	const size_t mib = 1 << 20;
+	uint8_t *buf = malloc(8 * mib);
+	dto_batch *b = dto_batch_create(2);
+
+	ASSERT_TRUE(buf && b);
+	clear_buf(buf, 8 * mib);
+	/* nothing to copy */
+	ASSERT_EQ(dto_submit_memcpy_split(b, buf + 4 * mib, buf, 0, 0, 0),
+		  DTO_ASYNC_FALLBACK);
+	/* overlapping buffers: the parts are copied in no particular order */
+	ASSERT_EQ(dto_submit_memcpy_split(b, buf + mib, buf, 2 * mib, 0, 0),
+		  DTO_ASYNC_FALLBACK);
+	ASSERT_EQ(dto_submit_memcpy_split(b, buf, buf + mib, 2 * mib, 0, 0),
+		  DTO_ASYNC_FALLBACK);
+	/* four parts do not fit a batch of two */
+	ASSERT_EQ(dto_submit_memcpy_split(b, buf + 4 * mib, buf, 4 * mib, mib, 0),
+		  DTO_ASYNC_FALLBACK);
+	/* none of these left anything in flight */
+	ASSERT_EQ(dto_batch_poll(b), DTO_ASYNC_FAILED);
+	dto_batch_destroy(b);
+	free(buf);
+	return 0;
+}
+
 int main(void)
 {
 	expect_dsa = getenv("DTO_TEST_EXPECT_DSA") != NULL;
@@ -1343,6 +1504,12 @@ int main(void)
 		TEST_ENTRY(test_batch_repair),
 		TEST_ENTRY(test_batch_concurrent_poll),
 		TEST_ENTRY(test_async_batch_copy),
+		TEST_ENTRY(test_spread_all_ops),
+		TEST_ENTRY(test_spread_repair),
+		TEST_ENTRY(test_spread_concurrent_poll),
+		TEST_ENTRY(test_spread_many),
+		TEST_ENTRY(test_split_copy),
+		TEST_ENTRY(test_split_copy_args),
 		{NULL, NULL}
 	};
 

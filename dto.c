@@ -2637,13 +2637,50 @@ struct dto_batch {
 	int cap;
 	int count;
 	_Atomic int state;
+	/* Submitted with dto_batch_submit_spread: every operation is a
+	 * descriptor of its own and completes on its own record. */
+	bool spread;
+	/* spread: the operations before this index have completed */
+	_Atomic int scan;
 };
 
 /* The record that completes the batch: the Batch descriptor's, or for a
- * single operation, sent as a plain descriptor, that operation's own. */
+ * single operation, sent as a plain descriptor, that operation's own. Not
+ * for a spread batch, which has a record per operation. */
 static __always_inline volatile uint8_t *batch_status(dto_batch *b)
 {
 	return b->count == 1 ? &b->comps[0].status : &b->comp.status;
+}
+
+/* Spread batch: the index of the first operation the device has not
+ * finished, b->count when there is none. Operations complete in any order,
+ * so this only moves past a prefix; the cached position spares later calls
+ * the records already seen. Safe from several threads: the position only
+ * grows, and a stale one costs a rescan. */
+static int spread_first_pending(dto_batch *b)
+{
+	int i = atomic_load_explicit(&b->scan, memory_order_relaxed);
+	const int start = i;
+
+	while (i < b->count &&
+	       __atomic_load_n((const uint8_t *)&b->comps[i].status,
+			       __ATOMIC_ACQUIRE) != 0)
+		i++;
+	if (i != start)
+		atomic_store_explicit(&b->scan, i, memory_order_relaxed);
+	return i;
+}
+
+/* Wait until the device has finished with everything it was given. */
+static void batch_wait_device(dto_batch *b)
+{
+	if (!b->spread) {
+		dsa_wait_no_adjust(batch_status(b));
+		return;
+	}
+	for (int i = spread_first_pending(b); i < b->count;
+	     i = spread_first_pending(b))
+		dsa_wait_no_adjust(&b->comps[i].status);
 }
 
 /* Wait out a batch the device may still be writing to. */
@@ -2651,7 +2688,7 @@ static void batch_quiesce(dto_batch *b)
 {
 	if (atomic_load_explicit(&b->state, memory_order_acquire) ==
 	    BATCH_SUBMITTED)
-		dsa_wait_no_adjust(batch_status(b));
+		batch_wait_device(b);
 	while (atomic_load_explicit(&b->state, memory_order_acquire) ==
 	       BATCH_REPAIRING)
 		_mm_pause();
@@ -2699,6 +2736,8 @@ void dto_batch_reset(dto_batch *b)
 	batch_quiesce(b);
 	b->count = 0;
 	b->hint = NULL;
+	b->spread = false;
+	atomic_store_explicit(&b->scan, 0, memory_order_relaxed);
 	atomic_store_explicit(&b->state, BATCH_BUILDING, memory_order_relaxed);
 }
 
@@ -2904,6 +2943,120 @@ int dto_batch_submit(dto_batch *b)
 	return DTO_ASYNC_SUBMITTED;
 }
 
+/* Mark operations [first, last) of a spread batch as never given to the
+ * device. The status is one the device does not write, so the poll redoes
+ * them on the CPU like any operation the device did not finish. */
+static void spread_mark_unsubmitted(dto_batch *b, int first, int last)
+{
+	for (int i = first; i < last; i++)
+		__atomic_store_n((uint8_t *)&b->comps[i].status,
+				 DTO_BATCH_NOT_SUBMITTED, __ATOMIC_RELEASE);
+}
+
+/* Give descriptors [first, last) to one work queue. Through a mapped portal
+ * that is an ENQCMD each. Through write() the whole run goes in one call:
+ * the driver takes as many descriptors as the buffer holds and says how many
+ * it accepted. Returns how many the queue took; they are the first ones. */
+static int spread_submit_run(dto_batch *b, struct dto_wq *wq, int first,
+			     int last)
+{
+	int i = first;
+
+	if (wq->wq_mmapped) {
+		for (; i < last; i++) {
+			if (async_submit(wq, &b->descs[i],
+					 BATCH_SUBMIT_RETRIES) != DTO_ASYNC_SUBMITTED)
+				break;
+		}
+		return i - first;
+	}
+
+	__builtin_ia32_sfence();
+	for (int attempt = 0; i < last && attempt < BATCH_SUBMIT_RETRIES;
+	     attempt++) {
+		ssize_t done = write(wq->wq_fd, &b->descs[i],
+				     sizeof(struct dsa_hw_desc) * (size_t)(last - i));
+
+		if (done > 0) {
+			i += (int)(done / (ssize_t)sizeof(struct dsa_hw_desc));
+			attempt = -1;	/* progress: the retries are per stall */
+		} else if (done == 0 || errno != EAGAIN) {
+			break;
+		} else {
+			_mm_pause();
+		}
+	}
+	return i - first;
+}
+
+__attribute__((visibility("default")))
+int dto_batch_submit_spread(dto_batch *b)
+{
+	int runs, taken = 0;
+
+	if (atomic_load_explicit(&b->state, memory_order_relaxed) !=
+	    BATCH_BUILDING)
+		return DTO_ASYNC_FALLBACK;
+	if (b->count == 0) {
+		atomic_store_explicit(&b->state, BATCH_DONE,
+				      memory_order_release);
+		return DTO_ASYNC_SUBMITTED;
+	}
+	if (!dto_initialized || use_std_lib_calls || num_wqs == 0)
+		return DTO_ASYNC_FALLBACK;
+
+	/* One run of consecutive operations per work queue, so that a queue
+	 * fed through write() gets its share in one call. */
+	runs = b->count < num_wqs ? b->count : num_wqs;
+	for (int r = 0; r < runs; r++) {
+		const int first = (int)((long)b->count * r / runs);
+		const int last = (int)((long)b->count * (r + 1) / runs);
+		const struct dsa_hw_desc *head = &b->descs[first];
+		struct dto_wq *wq = get_wq((void *)(uintptr_t)(head->dst_addr ?
+				head->dst_addr : head->src_addr));
+		int i = first;
+
+		if (unlikely(wq == NULL)) {
+			spread_mark_unsubmitted(b, first, last);
+			continue;
+		}
+		while (i < last) {
+			int end = i, got;
+
+			/* the operations this queue can take, up to the
+			 * first one that is too large for it */
+			while (end < last &&
+			       b->descs[end].xfer_size <= wq->max_transfer_size) {
+				struct dsa_hw_desc *d = &b->descs[end];
+
+				if (!(wq->dsa_gencap & GENCAP_CC_MEMORY))
+					d->flags &= ~IDXD_OP_FLAG_CC;
+				if (!wq->block_on_fault)
+					d->flags &= ~IDXD_OP_FLAG_BOF;
+				b->comps[end].status = 0;
+				end++;
+			}
+			got = end > i ? spread_submit_run(b, wq, i, end) : 0;
+			taken += got;
+			if (i + got < end) {
+				/* the queue stopped taking them: it is full */
+				spread_mark_unsubmitted(b, i + got, last);
+				break;
+			}
+			if (end < last)
+				spread_mark_unsubmitted(b, end, end + 1);
+			i = end + (end < last);
+		}
+	}
+	if (taken == 0)
+		return DTO_ASYNC_FALLBACK;	/* still building: nothing is in flight */
+
+	b->spread = true;
+	atomic_store_explicit(&b->scan, 0, memory_order_relaxed);
+	atomic_store_explicit(&b->state, BATCH_SUBMITTED, memory_order_release);
+	return DTO_ASYNC_SUBMITTED;
+}
+
 /* Fill n bytes with the 8-byte pattern, as Memory Fill does. */
 static void cpu_fill(void *dst, uint64_t pattern, size_t n)
 {
@@ -3022,6 +3175,31 @@ int dto_batch_poll(dto_batch *b)
 	if (state == BATCH_REPAIRING)
 		return DTO_ASYNC_PENDING;
 
+	if (b->spread) {
+		if (spread_first_pending(b) < b->count)
+			return DTO_ASYNC_PENDING;
+		/* Every record is in. One poller looks through them and redoes
+		 * what the device did not do; the others see PENDING meanwhile. */
+		if (!atomic_compare_exchange_strong(&b->state, &state,
+						    BATCH_REPAIRING))
+			return state == BATCH_DONE ? DTO_ASYNC_DONE :
+						     DTO_ASYNC_PENDING;
+		for (int i = 0; i < b->count; i++) {
+			status = b->comps[i].status & DSA_COMP_STATUS_MASK;
+			if (status != DSA_COMP_SUCCESS &&
+			    status != DTO_BATCH_NOT_SUBMITTED) {
+				async_log_failure(b->comps[i].status,
+						  b->descs[i].opcode,
+						  b->descs[i].xfer_size);
+				break;
+			}
+		}
+		batch_repair(b);
+		atomic_store_explicit(&b->state, BATCH_DONE,
+				      memory_order_release);
+		return DTO_ASYNC_DONE;
+	}
+
 	status = __atomic_load_n(batch_status(b), __ATOMIC_ACQUIRE);
 	if (status == 0)
 		return DTO_ASYNC_PENDING;
@@ -3045,7 +3223,7 @@ void dto_batch_wait(dto_batch *b)
 	if (atomic_load_explicit(&b->state, memory_order_acquire) !=
 	    BATCH_SUBMITTED)
 		return;
-	dsa_wait_no_adjust(batch_status(b));
+	batch_wait_device(b);
 	atomic_thread_fence(memory_order_acquire);
 }
 
@@ -3095,4 +3273,77 @@ int dto_submit_batch_copy(dto_batch *b, void **dst, void **src,
 			return DTO_ASYNC_FALLBACK;
 	}
 	return dto_batch_submit(b);
+}
+
+__attribute__((visibility("default")))
+size_t dto_max_transfer_size(void)
+{
+	size_t max = 0;
+
+	if (!dto_initialized || use_std_lib_calls)
+		return 0;
+	for (int i = 0; i < num_wqs; i++) {
+		if (max == 0 || wqs[i].max_transfer_size < max)
+			max = wqs[i].max_transfer_size;
+	}
+	return max;
+}
+
+/* Chunk size dto_submit_memcpy_split picks when the caller leaves it to DTO:
+ * small enough that one descriptor does not hold an engine for long, large
+ * enough that a region of a few hundred MB is a handful of descriptors. */
+#define SPLIT_DEFAULT_CHUNK ((size_t)16 << 20)
+#define SPLIT_MIN_CHUNK ((size_t)64 << 10)
+
+__attribute__((visibility("default")))
+int dto_submit_memcpy_split(dto_batch *b, void *dst, const void *src, size_t n,
+			    size_t chunk, unsigned int flags)
+{
+	const uintptr_t d = (uintptr_t)dst, s = (uintptr_t)src;
+	const size_t max = dto_max_transfer_size();
+	const bool pick = chunk == 0;
+	size_t count;
+
+	if (n == 0 || max == 0)
+		return DTO_ASYNC_FALLBACK;
+	/* the parts are copied in any order and at the same time */
+	if (d < s + n && s < d + n)
+		return DTO_ASYNC_FALLBACK;
+
+	if (pick) {
+		chunk = SPLIT_DEFAULT_CHUNK;
+		/* a part for every work queue, while the parts stay worth
+		 * a descriptor each */
+		if (n / chunk < num_wqs)
+			chunk = (n + num_wqs - 1) / num_wqs;
+		if (chunk < SPLIT_MIN_CHUNK)
+			chunk = SPLIT_MIN_CHUNK;
+	}
+	if (chunk > max)
+		chunk = max;
+	if (pick && (n + chunk - 1) / chunk > (size_t)b->cap) {
+		/* fewer, larger parts, if the queues allow them */
+		chunk = (n + (size_t)b->cap - 1) / (size_t)b->cap;
+		if (chunk > max)
+			return DTO_ASYNC_FALLBACK;
+	}
+	/* whole pages: when the buffers are page aligned, no two parts then
+	 * touch the same page */
+	if (chunk > 4096 && (chunk & 4095) != 0)
+		chunk = pick && ((chunk + 4095) & ~(size_t)4095) <= max ?
+			(chunk + 4095) & ~(size_t)4095 : chunk & ~(size_t)4095;
+	count = (n + chunk - 1) / chunk;
+	if (count > (size_t)b->cap)
+		return DTO_ASYNC_FALLBACK;
+
+	dto_batch_reset(b);
+	for (size_t off = 0; off < n; off += chunk) {
+		const size_t len = n - off < chunk ? n - off : chunk;
+
+		if (dto_batch_add_memmove(b, (uint8_t *)dst + off,
+					  (const uint8_t *)src + off, len,
+					  flags) < 0)
+			return DTO_ASYNC_FALLBACK;
+	}
+	return dto_batch_submit_spread(b);
 }
