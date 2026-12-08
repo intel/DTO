@@ -22,8 +22,10 @@
 #include "../dto.h"
 #include <nmmintrin.h>
 #include <stdint.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 /* Buffer sizes spanning below and above the DSA threshold (65536) */
 static const size_t test_sizes[] = {
@@ -1305,6 +1307,61 @@ static int test_async_batch_copy(void)
 	return 0;
 }
 
+/* The submission path DTO reports agrees with what this process may do: map
+ * a work queue's portal, or not. Without a usable work queue it reports that
+ * nothing is offloaded. */
+static int test_submit_path(void)
+{
+	int wqs = dto_wq_count();
+	int path = dto_submit_path();
+	dto_async_op op;
+	static char src[8192], dst[8192];
+
+	if (wqs == 0) {
+		ASSERT_TRUE(!expect_dsa);
+		ASSERT_EQ(path, DTO_SUBMIT_PATH_NONE);
+		ASSERT_EQ(dto_submit_memcpy(&op, dst, src, sizeof(src), 0),
+			  DTO_ASYNC_FALLBACK);
+		return 0;
+	}
+	ASSERT_TRUE(wqs > 0);
+	ASSERT_TRUE(path == DTO_SUBMIT_PATH_PORTAL ||
+		    path == DTO_SUBMIT_PATH_WRITE);
+
+	/* The first work queue of DTO_WQ_LIST, when the test was given one:
+	 * the path is the mapped portal exactly when this process can map it. */
+	const char *list = getenv("DTO_WQ_LIST");
+	if (list != NULL && wqs == 1) {
+		char path_buf[256];
+		size_t len = strcspn(list, ";");
+		int fd;
+		void *portal;
+
+		ASSERT_TRUE(len < 64);
+		snprintf(path_buf, sizeof(path_buf), "/dev/dsa/%.*s", (int)len, list);
+		fd = open(path_buf, O_RDWR);
+		ASSERT_TRUE(fd >= 0);
+		portal = mmap(NULL, 0x1000, PROT_WRITE, MAP_SHARED | MAP_POPULATE,
+			      fd, 0);
+		ASSERT_EQ(path, portal != MAP_FAILED ? DTO_SUBMIT_PATH_PORTAL :
+						       DTO_SUBMIT_PATH_WRITE);
+		if (portal != MAP_FAILED)
+			munmap(portal, 0x1000);
+		close(fd);
+	}
+
+	/* either way a submission goes through (both buffers faulted in first:
+	 * the queue may not block on page faults) */
+	memset(src, 0x3c, sizeof(src));
+	memset(dst, 0, sizeof(dst));
+	ASSERT_EQ(dto_submit_memcpy(&op, dst, src, sizeof(src), 0),
+		  DTO_ASYNC_SUBMITTED);
+	dto_async_wait(&op);
+	ASSERT_EQ(dto_async_poll(&op), DTO_ASYNC_DONE);
+	ASSERT_EQ(memcmp(dst, src, sizeof(src)), 0);
+	return 0;
+}
+
 int main(void)
 {
 	expect_dsa = getenv("DTO_TEST_EXPECT_DSA") != NULL;
@@ -1343,6 +1400,7 @@ int main(void)
 		TEST_ENTRY(test_batch_repair),
 		TEST_ENTRY(test_batch_concurrent_poll),
 		TEST_ENTRY(test_async_batch_copy),
+		TEST_ENTRY(test_submit_path),
 		{NULL, NULL}
 	};
 
