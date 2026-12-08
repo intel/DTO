@@ -929,27 +929,55 @@ static void cleanup_devices() {
 }
 #endif
 
+/* How long test_write_syscall waits for its no-op to complete. */
+#define WRITE_PROBE_WAIT_MS 10
+
+/* Completion records of the no-ops test_write_syscall submits, one per work
+ * queue. Static because the device writes the record whenever it gets to
+ * the no-op, which can be after test_write_syscall has stopped waiting. */
+static struct dsa_completion_record write_probe_comp[MAX_WQS]
+	__attribute__((aligned(32)));
+
+/* Does the driver take descriptors through write() on the work queue's
+ * device file? It does if it accepts one: the kernel rejects the write()
+ * otherwise. The no-op's completion only confirms it, and can be late: a
+ * work queue that other work keeps busy (large copies of another process,
+ * say) runs the no-op when an engine is free. A late completion does not
+ * make the work queue unusable, so past WRITE_PROBE_WAIT_MS the accepted
+ * write() is the answer. */
 static bool test_write_syscall(struct dto_wq *wq)
 {
 	struct dsa_hw_desc desc = {0};
-	struct dsa_completion_record comp __attribute__((aligned(32)));
-	int retry = 0;
+	struct dsa_completion_record *comp = &write_probe_comp[wq - wqs];
+	/* the device writes the status */
+	const volatile uint8_t *status = &comp->status;
+	struct timespec start, now;
 
 	desc.opcode = DSA_OPCODE_NOOP;
 	desc.flags = IDXD_OP_FLAG_CRAV | IDXD_OP_FLAG_RCR;
-	comp.status = 0;
+	comp->status = 0;
 
-	desc.completion_addr = (unsigned long)&comp;
+	desc.completion_addr = (unsigned long)comp;
 
-	if (dsa_submit(wq, &desc) == SUCCESS) {
-		while (comp.status == 0 && retry++ < 10000)
+	if (dsa_submit(wq, &desc) != SUCCESS)
+		return false;
+
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	while (*status == 0) {
+		for (int i = 0; i < 1000 && *status == 0; i++)
 			_mm_pause();
-
-		if (comp.status == DSA_COMP_SUCCESS)
-			return true;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if ((now.tv_sec - start.tv_sec) * 1000 +
+		    (now.tv_nsec - start.tv_nsec) / 1000000 >= WRITE_PROBE_WAIT_MS)
+			break;
 	}
 
-	return false;
+	if (*status == 0) {
+		LOG_TRACE("%s: write() accepted, its no-op not complete after %d ms: "
+			  "the work queue is busy\n", wq->wq_path, WRITE_PROBE_WAIT_MS);
+		return true;
+	}
+	return *status == DSA_COMP_SUCCESS;
 }
 
 static int dsa_init_from_wq_list(char *wq_list)

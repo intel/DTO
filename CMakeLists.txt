@@ -213,6 +213,16 @@ if(DTO_BUILD_TESTS)
             TIMEOUT 120
         )
     endif()
+    # A process that initializes DTO while the work queues are busy must
+    # still offload (passes without DSA hardware: nothing to test then).
+    add_executable(dto-test-init-busy tests/test_init_busy.c)
+    target_link_libraries(dto-test-init-busy PRIVATE DTO::dto pthread)
+    add_test(NAME init_busy COMMAND dto-test-init-busy)
+    set_tests_properties(init_busy PROPERTIES
+        LABELS "functional"
+        TIMEOUT 120
+    )
+
     # dtoctl option handling and environment setup (no DSA hardware needed)
     add_test(NAME dtoctl
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dtoctl.sh
