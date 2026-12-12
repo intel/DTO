@@ -281,6 +281,19 @@ int dto_submit_batch_copy(dto_batch *b, void **dst, void **src,
  * per operation, and operations the device did not finish redone on the CPU
  * before dto_batch_poll returns DTO_ASYNC_DONE.
  *
+ * A large copy occupies every engine behind the work queues it is spread
+ * over until it is done, and operations submitted to those work queues
+ * meanwhile wait for it. The environment variable DTO_BULK_WQ_LIST names
+ * work queues for spread batches alone: spread batches then use only those,
+ * and every other submit (and the interposed libc calls) only the work
+ * queues of DTO_WQ_LIST, or the ones DTO finds itself, without those of
+ * DTO_BULK_WQ_LIST. With the two sets in different groups of a device, each
+ * with engines of its own, small operations do not wait for a large copy. A
+ * work queue named in both lists is used by both. When every work queue DTO
+ * finds itself is in DTO_BULK_WQ_LIST, the other submits use those work
+ * queues as well. Without a usable work queue in DTO_BULK_WQ_LIST, spread
+ * batches use the same work queues as everything else.
+ *
  * Each work queue gets a run of consecutive operations. On a work queue that
  * takes descriptors through write() on its device file rather than through a
  * mapped portal, the run goes in one call, so a spread batch costs one system
@@ -297,8 +310,10 @@ int dto_submit_batch_copy(dto_batch *b, void **dst, void **src,
 
 int dto_batch_submit_spread(dto_batch *b);
 
-/* The largest size one descriptor may have on every work queue DTO uses (the
- * smallest max_transfer_size among them), 0 when DTO is not offloading. */
+/* The largest size one operation of a spread batch may have on every work
+ * queue such a batch uses (the smallest max_transfer_size among them: those
+ * of DTO_BULK_WQ_LIST when it is in use, all of DTO's otherwise), 0 when DTO
+ * is not offloading. */
 size_t dto_max_transfer_size(void);
 
 /* Copy n bytes from src to dst as several operations of at most chunk bytes

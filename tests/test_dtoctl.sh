@@ -52,12 +52,14 @@ status() {
 
 # --- every option sets its variable ---
 run "$DTOCTL" -l "$LIB" --dry-run -w umwait -b 64K -c 0.25 -n 2 -q 'wq0.0;wq2.0' \
+    --bulk-wq-list 'wq0.1;wq2.1' \
     --umwait-delay 5000 --overlapping-memmove=dsa --no-memcpy --no-memmove \
     --no-memset --no-memcmp --no-cache-control --no-auto-adjust --stdc-only \
     --log-file=/tmp/dto.log --log-level 1 --stats-file=/tmp/dto.stats prog 'a b'
 status "dry-run succeeds" 0
 for v in DTO_WAIT_METHOD=umwait DTO_MIN_BYTES=65536 DTO_CPU_SIZE_FRACTION=0.25 \
-         DTO_IS_NUMA_AWARE=2 "DTO_WQ_LIST='wq0.0;wq2.0'" DTO_UMWAIT_DELAY=5000 \
+         DTO_IS_NUMA_AWARE=2 "DTO_WQ_LIST='wq0.0;wq2.0'" \
+         "DTO_BULK_WQ_LIST='wq0.1;wq2.1'" DTO_UMWAIT_DELAY=5000 \
          DTO_OVERLAPPING_MEMMOVE_ACTION=1 DTO_DSA_MEMCPY=0 DTO_DSA_MEMMOVE=0 \
          DTO_DSA_MEMSET=0 DTO_DSA_MEMCMP=0 DTO_DSA_CC=0 DTO_AUTO_ADJUST_KNOBS=0 \
          DTO_USESTDC_CALLS=1 DTO_LOG_FILE=/tmp/dto.log DTO_LOG_LEVEL=1 \
@@ -117,6 +119,8 @@ for bad in "-w bogus" "-b 64Q" "-b abc" "-b -1" "-c 1.5" "-c nan" "-n 3" \
 done
 run "$DTOCTL" -l "$LIB" -q '' true
 status "rejects an empty WQ list" 64
+run "$DTOCTL" -l "$LIB" --bulk-wq-list '' true
+status "rejects an empty bulk WQ list" 64
 
 # --- exit status ---
 run "$DTOCTL" -l "$LIB"

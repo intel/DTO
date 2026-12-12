@@ -83,6 +83,32 @@ flag and the copy stops at the first untouched page. Run the suite once with
 `block_on_fault` enabled and once without to cover both. It assumes all work
 queues DTO uses share the same setting.
 
+## Bulk Work Queue Test
+
+`bulk_wq` checks `DTO_BULK_WQ_LIST`: spread batches and split copies use the
+work queues it names and everything else the other ones, with a work queue in
+both lists, with unusable names, and with the other work queues discovered by
+DTO. It needs two usable work queues (the first two of `DTO_WQ_LIST` when that
+is set) and passes without them, having nothing to test.
+
+```bash
+ctest -R bulk_wq
+```
+
+DTO's log shows which work queues are in which set, but only a difference in
+`max_transfer_size` shows where an operation went. To have the test check
+that too, give one of two work queues a smaller limit and name both:
+
+```bash
+sudo accel-config disable-wq dsa2/wq2.0
+sudo accel-config config-wq dsa2/wq2.0 --max-transfer-size=1048576   # with its other settings
+sudo accel-config enable-wq dsa2/wq2.0
+sudo DTO_WQ_LIST="wq0.0;wq2.0" ./dto-test-bulk-wq
+```
+
+Disabling a work queue clears its configuration, so pass its mode, type, name
+and the other settings again with `config-wq`.
+
 ## dtoctl Tests
 
 Checks for the `dtoctl` wrapper: every option sets its `DTO_*` variable,

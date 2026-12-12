@@ -62,6 +62,10 @@ Following environment variables control the behavior of DTO library:
 	DTO_WQ_LIST="semi-colon(;) separated list of DSA WQs to use". The WQ names should match their names in /dev/dsa/ directory (see example below).
 				If not specified, DTO will try to auto-discover and use all available WQs. Auto-discovery requires DTO to be
 				built with accel-config support (see Build options); otherwise DTO_WQ_LIST is mandatory.
+	DTO_BULK_WQ_LIST="semi-colon(;) separated list of DSA WQs for spread batches and split copies" (dto_batch_submit_spread and
+				dto_submit_memcpy_split, see the explicit API below). When set, those calls use only these WQs and everything else
+				only the other ones: the WQs in DTO_WQ_LIST or, when DTO discovers them, all but these. If not specified, there
+				is one set of WQs for everything.
    DTO_DSA_MEMCPY=0/1, 1 (default) - DTO uses DSA to process memcpy, 0 - DTO uses system memcpy
    DTO_DSA_MEMMOVE=0/1, 1 (default) - DTO uses DSA to process memmove, 0 - DTO uses system memmove
    DTO_DSA_MEMSET=0/1, 1 (default) - DTO uses DSA to process memset, 0 - DTO use system memset
@@ -142,12 +146,39 @@ not on how many engines each has. One engine already copies at its device's
 full rate, so more engines in a work queue's group do not speed up a copy
 whose pages are present; they help when the destination takes page faults,
 which the engines then wait for in parallel. Put the work queues on several
-devices of the buffers' NUMA node. Operations that should not wait for a large
-copy need engines the copy cannot occupy, which means a work queue in another
-group and, today, another process: DTO uses one list of work queues for
-everything a process submits. Do not give concurrent operations the same
+devices of the buffers' NUMA node. Do not give concurrent operations the same
 destination: descriptors that write the same memory at the same time run
 orders of magnitude slower.
+
+A spread copy occupies every engine behind its work queues until it is done,
+and an operation submitted to the same work queues meanwhile waits for all of
+it. Operations that should not wait need engines the copy cannot occupy: a
+second group on each device, with a work queue and an engine of its own.
+`DTO_BULK_WQ_LIST` names the work queues for spread batches and split copies,
+and everything else then uses only the other work queues:
+
+```bash
+# on each device: engines 0 to 2 and wq0.0 for large copies, engine 3 and wq0.1 for the rest
+accel-config config-engine dsa0/engine0.0 --group-id=0    # also engine0.1 and engine0.2
+accel-config config-engine dsa0/engine0.3 --group-id=1
+accel-config config-wq dsa0/wq0.0 --group-id=0 --mode=shared --type=user --driver-name=user \
+    --name=bulk --priority=1 --wq-size=64 --threshold=63
+accel-config config-wq dsa0/wq0.1 --group-id=1 --mode=shared --type=user --driver-name=user \
+    --name=small --priority=1 --wq-size=64 --threshold=63
+accel-config enable-device dsa0
+accel-config enable-wq dsa0/wq0.0 dsa0/wq0.1
+
+export DTO_WQ_LIST="wq0.1;wq2.1"         # everything else
+export DTO_BULK_WQ_LIST="wq0.0;wq2.0"    # spread batches and split copies
+```
+
+A work queue named in both lists is used by both. With `DTO_WQ_LIST` unset,
+DTO discovers the work queues for everything else and leaves out the ones in
+`DTO_BULK_WQ_LIST`. If every work queue it discovers is in `DTO_BULK_WQ_LIST`,
+everything else uses those work queues as well, with a line in the log at
+`DTO_LOG_LEVEL=1`. A work queue in `DTO_BULK_WQ_LIST` that cannot be used is
+left out, also with a line in the log; if none can be used, spread batches use
+the same work queues as everything else.
 
 Explicit submits are not subject to `DTO_MIN_BYTES`: the caller decides what to
 offload. `DTO_SUBMIT_BOF` makes the device wait for page faults to be

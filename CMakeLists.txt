@@ -213,6 +213,16 @@ if(DTO_BUILD_TESTS)
             TIMEOUT 120
         )
     endif()
+    # DTO_BULK_WQ_LIST: work queues of their own for spread batches and split
+    # copies (passes without two usable DSA work queues: nothing to test then).
+    add_executable(dto-test-bulk-wq tests/test_bulk_wq.c)
+    target_link_libraries(dto-test-bulk-wq PRIVATE DTO::dto pthread)
+    add_test(NAME bulk_wq COMMAND dto-test-bulk-wq)
+    set_tests_properties(bulk_wq PROPERTIES
+        LABELS "functional"
+        TIMEOUT 120
+    )
+
     # dtoctl option handling and environment setup (no DSA hardware needed)
     add_test(NAME dtoctl
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dtoctl.sh
