@@ -20,6 +20,7 @@
 
 #include "dto_test_utils.h"
 #include "../dto.h"
+#include "../dto_deferred_init.h"
 #include <nmmintrin.h>
 #include <stdint.h>
 #include <pthread.h>
@@ -1305,6 +1306,26 @@ static int test_async_batch_copy(void)
 	return 0;
 }
 
+/* In a library that initializes at load time, dto_initialize() only reports
+ * whether DTO can offload. */
+static int test_initialize_reports(void)
+{
+	static uint8_t src[8192], dst[8192];
+	const int usable = dto_initialize();
+	dto_async_op op;
+	int rc;
+
+	ASSERT_TRUE(!expect_dsa || usable);
+	ASSERT_EQ(dto_initialize(), usable);
+	memset(src, 0x42, sizeof(src));
+	memset(dst, 0, sizeof(dst));
+	rc = dto_submit_memcpy(&op, dst, src, sizeof(src), 0);
+	ASSERT_EQ(rc, usable ? DTO_ASYNC_SUBMITTED : DTO_ASYNC_FALLBACK);
+	if (rc == DTO_ASYNC_SUBMITTED)
+		ASSERT_EQ(finish(&op), DTO_ASYNC_DONE);
+	return 0;
+}
+
 int main(void)
 {
 	expect_dsa = getenv("DTO_TEST_EXPECT_DSA") != NULL;
@@ -1343,6 +1364,7 @@ int main(void)
 		TEST_ENTRY(test_batch_repair),
 		TEST_ENTRY(test_batch_concurrent_poll),
 		TEST_ENTRY(test_async_batch_copy),
+		TEST_ENTRY(test_initialize_reports),
 		{NULL, NULL}
 	};
 
