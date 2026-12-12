@@ -74,6 +74,38 @@ Following environment variables control the behavior of DTO library:
 	DTO_CRC_MIN_BYTES=xxxx smallest buffer dto_crc32c_with_seed() sends to DSA; smaller ones are checksummed on the CPU (default: DTO_MIN_BYTES).
 ```
 
+### How descriptors reach the device: mapped portal or write()
+
+DTO maps each work queue's portal and submits a descriptor with one `ENQCMD`
+instruction, without entering the kernel. The kernel refuses that mapping to a
+process without `CAP_SYS_RAWIO` on devices it does not trust with direct
+submission from user space (INTEL-SA-01084; `mmap` fails with `EPERM`). DTO
+then hands each descriptor to `write()` on the work queue's device file, when
+the driver takes descriptors that way. The device does the same work; each
+submission is a system call instead of an instruction.
+
+Which of the two a process uses is logged per work queue when DTO starts:
+the `write()` case at `DTO_LOG_LEVEL=1`, the mapped portal at
+`DTO_LOG_LEVEL=2`. A program can ask with `dto_submit_path()` (`dto.h`).
+
+To use the mapped portal, give the process `CAP_SYS_RAWIO` as an ambient
+capability; it does not need to run as root. In a systemd unit that is
+`AmbientCapabilities=CAP_SYS_RAWIO`, and for a command started by hand:
+
+```bash
+sudo capsh --keep=1 --user=<user> --inh=cap_sys_rawio --addamb=cap_sys_rawio -- -c '<command>'
+```
+
+A file capability (`setcap cap_sys_rawio+ep <program>`) grants it too, but the
+dynamic loader then starts the program in secure-execution mode, where it
+ignores `LD_LIBRARY_PATH` and restricts `LD_PRELOAD` (see ld.so(8)). Use it
+only for a program that links DTO and finds it through its run path or the
+system's library directories, not to preload `libdto.so`.
+
+That capability is what the kernel's check is for: it lets the process hand
+descriptors to the device without the kernel looking at them, so grant it only
+to programs trusted with the device.
+
 Although not the only usage models of DTO, the following are some common ones:
    Latency reduction - the goal is to minimize the latency of offloaded operations. Use the following settings:
       DTO_AUTO_ADJUST_KNOBS=1 (the CPU fraction setting is critical to this mode. The optimal value is dynamic so autotune algorithm needs to be enabled) 

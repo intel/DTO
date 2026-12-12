@@ -92,6 +92,8 @@ struct dto_wq {
 	bool block_on_fault;
 	int wq_fd;
 	void *wq_portal;
+	/* descriptors go through the mapped portal (ENQCMD from user space);
+	 * otherwise through write() on wq_fd, a system call per submission */
 	bool wq_mmapped;
 };
 
@@ -952,6 +954,41 @@ static bool test_write_syscall(struct dto_wq *wq)
 	return false;
 }
 
+/* Decide how descriptors reach an opened work queue: through its mapped
+ * portal, or, where the kernel refuses the mapping, through write() on the
+ * device file if the driver takes descriptors that way. Returns 0, or
+ * -errno of the mmap when neither works. */
+static int map_wq_portal(struct dto_wq *wq)
+{
+	int err;
+
+	wq->wq_portal = mmap(NULL, 0x1000, PROT_WRITE, MAP_SHARED | MAP_POPULATE,
+			     wq->wq_fd, 0);
+	if (wq->wq_portal != MAP_FAILED) {
+		wq->wq_mmapped = true;
+		close(wq->wq_fd);
+		LOG_TRACE("%s: portal mapped, descriptors are submitted from user space "
+			  "(ENQCMD, no system call)\n", wq->wq_path);
+		return 0;
+	}
+
+	err = errno;
+	wq->wq_mmapped = false;
+	if (!test_write_syscall(wq)) {
+		LOG_ERROR("mmap error for DSA wq: %s, error: %s\n", wq->wq_path, strerror(err));
+		return -err;
+	}
+	/* Not an error, but it costs a system call per submission where the
+	 * mapped portal costs none, so say so at the first log level. EPERM is
+	 * the kernel refusing direct submission to a process without
+	 * CAP_SYS_RAWIO (INTEL-SA-01084). */
+	LOG_ERROR("%s: cannot map the portal (%s)%s; descriptors are submitted with "
+		  "write()\n", wq->wq_path, strerror(err),
+		  err == EPERM ? ", which the kernel allows only with CAP_SYS_RAWIO "
+				 "(or run as root)" : "");
+	return 0;
+}
+
 static int dsa_init_from_wq_list(char *wq_list)
 {
 	char *wq;
@@ -1052,27 +1089,9 @@ static int dsa_init_from_wq_list(char *wq_list)
 			goto fail_wq;
 		}
 
-		// map DSA WQ portal
-		wqs[num_wqs].wq_portal = mmap(NULL, 0x1000, PROT_WRITE, MAP_SHARED | MAP_POPULATE,
-				wqs[num_wqs].wq_fd, 0);
-
-		if (wqs[num_wqs].wq_portal == MAP_FAILED) {
-			/* In case the driver doesn't support mmap, test if it
-			 * supports write system call for work submission, and
-			 * if yes, fallback to using write syscall.
-			 */
-
-			rc = -errno;
-			if (test_write_syscall(&wqs[num_wqs]))
-				wqs[num_wqs].wq_mmapped = false;
-			else {
-				LOG_ERROR("mmap error for DSA wq: %s, error: %s\n", wqs[num_wqs].wq_path, strerror(errno));
-				goto fail_wq;
-			}
-		} else {
-			wqs[num_wqs].wq_mmapped = true;
-			close(wqs[num_wqs].wq_fd);
-		}
+		rc = map_wq_portal(&wqs[num_wqs]);
+		if (rc)
+			goto fail_wq;
 
 #ifdef DTO_NUMA_SUPPORT
 		if (is_numa_aware) {
@@ -1232,25 +1251,9 @@ static int dsa_init_from_accfg(void)
 			goto fail_wq;
 		}
 
-		// map DSA WQ portal
-		wqs[i].wq_portal = mmap(NULL, 0x1000, PROT_WRITE, MAP_SHARED | MAP_POPULATE, wqs[i].wq_fd, 0);
-
-		if (wqs[i].wq_portal == MAP_FAILED) {
-			/* In case the driver doesn't support mmap, test if it
-			 * supports write system call for work submission, and
-			 * if yes, fallback to using write syscall.
-			 */
-			rc = -errno;
-			if (test_write_syscall(&wqs[i]))
-				wqs[num_wqs].wq_mmapped = false;
-			else {
-				LOG_ERROR("mmap error for DSA wq: %s, error: %s\n", wqs[i].wq_path, strerror(errno));
-				goto fail_wq;
-			}
-		} else {
-			wqs[i].wq_mmapped = true;
-			close(wqs[i].wq_fd);
-		}
+		rc = map_wq_portal(&wqs[i]);
+		if (rc)
+			goto fail_wq;
 	}
 
 #ifdef DTO_NUMA_SUPPORT
@@ -1622,9 +1625,10 @@ static int init_dto(void)
 				log_level, collect_stats, use_std_lib_calls, dsa_min_size,
 				cpu_size_fraction_float, wait_names[wait_method], auto_adjust_knobs, numa_aware_names[is_numa_aware], dto_dsa_cc);
 			for (int i = 0; i < num_wqs; i++)
-				LOG_TRACE("[%d] wq_path: %s, wq_size: %d, dsa_cap: %lx, block_on_fault: %d\n", i,
+				LOG_TRACE("[%d] wq_path: %s, wq_size: %d, dsa_cap: %lx, block_on_fault: %d, submit: %s\n", i,
 					wqs[i].wq_path, wqs[i].wq_size, wqs[i].dsa_gencap,
-					wqs[i].block_on_fault);
+					wqs[i].block_on_fault,
+					wqs[i].wq_mmapped ? "mapped portal" : "write()");
 		}
 		dto_initialized = 1;
 
@@ -2547,6 +2551,28 @@ __attribute__((visibility("default")))
 int dto_wait_blocks(void)
 {
 	return 0;
+}
+
+__attribute__((visibility("default")))
+int dto_wq_count(void)
+{
+	if (!dto_initialized || use_std_lib_calls)
+		return 0;
+	return num_wqs;
+}
+
+__attribute__((visibility("default")))
+int dto_submit_path(void)
+{
+	int n = dto_wq_count();
+
+	if (n == 0)
+		return DTO_SUBMIT_PATH_NONE;
+	for (int i = 0; i < n; i++) {
+		if (!wqs[i].wq_mmapped)
+			return DTO_SUBMIT_PATH_WRITE;
+	}
+	return DTO_SUBMIT_PATH_PORTAL;
 }
 
 __attribute__((visibility("default")))

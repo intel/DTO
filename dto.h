@@ -190,6 +190,29 @@ void dto_async_wait(dto_async_op *op);
  * None of the current wait methods does, so this returns 0. */
 int dto_wait_blocks(void);
 
+/* ---- What DTO is using ----
+ *
+ * dto_wq_count is the number of work queues DTO submits to: 0 when it is not
+ * offloading (not initialized, disabled with DTO_USESTDC_CALLS, or no usable
+ * work queue was found).
+ *
+ * dto_submit_path says how descriptors reach the device. DTO maps each work
+ * queue's portal and submits with one ENQCMD instruction, without entering
+ * the kernel. Where the kernel refuses the mapping, DTO hands each descriptor
+ * to write() on the work queue's device file instead, when the driver takes
+ * them that way: the same result for one system call per submission. The
+ * kernel refuses the mapping to a process without CAP_SYS_RAWIO on devices it
+ * does not trust with direct submission from user space (INTEL-SA-01084).
+ * DTO also logs which it uses per work queue: the write() case at
+ * DTO_LOG_LEVEL=1, the mapped case at 2.
+ */
+#define DTO_SUBMIT_PATH_NONE	0	/* not offloading */
+#define DTO_SUBMIT_PATH_PORTAL	1	/* mapped portal on every work queue */
+#define DTO_SUBMIT_PATH_WRITE	2	/* write() on at least one work queue */
+
+int dto_wq_count(void);
+int dto_submit_path(void);
+
 /* Results of a completed (DTO_ASYNC_DONE) operation. */
 uint32_t dto_async_crc_val(const dto_async_op *op);	/* raw CRC32C */
 uint32_t dto_async_crc32c_val(const dto_async_op *op);	/* seeded (iSCSI) */
