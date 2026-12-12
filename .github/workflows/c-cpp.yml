@@ -7,25 +7,47 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  workflow_dispatch:
 
 jobs:
   build:
+    name: build (${{ matrix.name }})
 
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the default build: work queue discovery with accel-config, NUMA awareness
+          - name: default
+            packages: accel-config libaccel-config-dev uuid-dev libnuma-dev
+            options: ""
+          # without the two optional libraries, which are then not installed either
+          - name: no accel-config, no NUMA
+            packages: ""
+            options: -DDTO_ACCEL_CONFIG_SUPPORT=OFF -DDTO_NUMA_SUPPORT=OFF
 
     steps:
     - uses: actions/checkout@v4
-    - name: Install accel-config
-      run: sudo apt install -y accel-config libaccel-config-dev
-    - name: Install uuid
-      run: sudo apt install -y uuid-dev
-    - name: Install libnuma
-      run: sudo apt install -y libnuma-dev
+    # Update first: the package index in the runner image can be older than the
+    # mirror, and apt then asks for a package version the mirror no longer has.
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ${{ matrix.packages }}
+    - name: Configure
+      run: cmake -B build -DDTO_BUILD_TESTS=ON ${{ matrix.options }}
     - name: Build
-      run: make
-    - name: Install DTO
-      run: sudo make install
-    - name: Build dto-test
-      run: export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/lib64/; make dto-test
+      run: cmake --build build -j
+    # The runners have no DSA device: DTO finds no work queue and does every
+    # operation on the CPU, so these check the tests' CPU fallback paths.
+    - name: Functional tests
+      working-directory: build
+      run: ctest --label-regex functional --output-on-failure
     - name: Run dto-test
-      run: LD_LIBRARY_PATH=/usr/lib64 ./dto-test
+      working-directory: build
+      run: ./dto-test
+    - name: Install
+      run: cmake --install build --prefix "$RUNNER_TEMP/dto"
