@@ -90,6 +90,8 @@ struct dto_wq {
 	/* the work queue's block_on_fault attribute: whether descriptors may
 	 * carry IDXD_OP_FLAG_BOF (a queue without it rejects them) */
 	bool block_on_fault;
+	/* NUMA node of the queue's device, -1 when it has none */
+	int numa_node;
 	int wq_fd;
 	void *wq_portal;
 	bool wq_mmapped;
@@ -134,11 +136,25 @@ static struct dto_wq wqs[MAX_WQS];
 static struct dto_device* devices[MAX_NUMA_NODES];
 #endif
 static uint8_t num_wqs;
+/* Every open work queue: the num_wqs above, then the ones that only
+ * DTO_BULK_WQ_LIST names. */
+static uint8_t num_open_wqs;
+/* The work queues that spread batches and split copies choose from: the ones
+ * DTO_BULK_WQ_LIST names (bulk_separate), and without it the num_wqs above. */
+static struct dto_wq *bulk_wqs[MAX_WQS];
+static uint8_t num_bulk_wqs;
+static bool bulk_separate;
+#ifdef DTO_NUMA_SUPPORT
+static struct dto_device *bulk_devices[MAX_NUMA_NODES];
+#endif
 /* round-robin start position for the next thread that picks a WQ (get_wq) */
 static atomic_uint next_thread_wq;
 /* this thread's round-robin position */
 static __thread unsigned int thr_wq_rr;
 static __thread bool thr_wq_rr_set;
+/* and its position among the work queues of spread batches (get_bulk_wq) */
+static __thread unsigned int thr_bulk_rr;
+static __thread bool thr_bulk_rr_set;
 static atomic_uchar dto_initialized;
 static atomic_uchar dto_initializing;
 static uint8_t use_std_lib_calls;
@@ -848,26 +864,30 @@ static unsigned long long dto_get_param_ullong(int dir_fd, char *path, int *err)
 }
 
 #ifdef DTO_NUMA_SUPPORT
-static struct dto_device* get_dto_device(int dev_numa_node) {
+static struct dto_device* get_dto_device(struct dto_device **devs, int dev_numa_node) {
 	struct dto_device* dev = NULL;
 
-	if (devices[dev_numa_node] == NULL) {
+	/* a device without a node (-1) is in no node's list */
+	if (dev_numa_node < 0 || dev_numa_node >= MAX_NUMA_NODES)
+		return NULL;
+
+	if (devs[dev_numa_node] == NULL) {
 		dev = calloc(1, sizeof(struct dto_device));
-		devices[dev_numa_node] = dev;
+		devs[dev_numa_node] = dev;
 	} else {
-		dev = devices[dev_numa_node];
+		dev = devs[dev_numa_node];
 	}
 
 	return dev;
 }
 
-static void correct_devices_list() {
+static void correct_devices_list(struct dto_device **devs) {
 	struct dto_device* dev = NULL;
 	for (uint8_t i = 0; i < MAX_NUMA_NODES; i++) {
-		if (devices[i] != NULL) {
-			dev = devices[i];
+		if (devs[i] != NULL) {
+			dev = devs[i];
 		} else {
-			devices[i] = dev;
+			devs[i] = dev;
 		}
 	}
 }
@@ -917,14 +937,14 @@ static __always_inline  int get_numa_node(void* buf) {
 #endif
 
 #ifdef DTO_NUMA_SUPPORT
-static void cleanup_devices() {
+static void cleanup_devices(struct dto_device **devs) {
 	struct dto_device* dev = NULL;
 	for (uint i = 0; i < MAX_NUMA_NODES; i++) {
-		if (devices[i] != dev) {
-			dev = devices[i];
-			free(devices[i]);
+		if (devs[i] != dev) {
+			dev = devs[i];
+			free(devs[i]);
 		}
-		devices[i] = NULL;
+		devs[i] = NULL;
 	}
 }
 #endif
@@ -952,131 +972,149 @@ static bool test_write_syscall(struct dto_wq *wq)
 	return false;
 }
 
-static int dsa_init_from_wq_list(char *wq_list)
+/* Open the work queue wq (its name, "wq0.0") into *w: read its attributes,
+ * open its device file and map its portal, or find out whether it takes
+ * descriptors through write(). Returns 0, a positive value for a work queue
+ * that is not a shared one (not an error: it is left out), or a negative
+ * errno. */
+static int open_named_wq(const char *wq, struct dto_wq *w)
 {
-	char *wq;
+	char wq_mode[DTO_MAX_PARAM_LEN];
 	char file_path[PATH_MAX];
 	int dsa_id, wq_id;
 	int dir_fd;
 	int rc;
 
-	num_wqs = 0;
+	if (sscanf(wq, "wq%d.%d", &dsa_id, &wq_id) != 2) {
+		LOG_ERROR("Invalid WQ format %s\n", wq);
+		return -EINVAL;
+	}
 
-	wq = strtok(wq_list, ";");
-	while (wq != NULL) {
-		char wq_mode[DTO_MAX_PARAM_LEN];
+	snprintf(file_path, PATH_MAX, "/sys/bus/dsa/devices/dsa%d", dsa_id);
 
-		if (sscanf(wq, "wq%d.%d", &dsa_id, &wq_id) != 2) {
-			LOG_ERROR("Invalid WQ format %s\n", wq);
-			rc = -EINVAL;
-			goto fail_wq;
-		}
+	dir_fd = open(file_path, O_PATH);
+	if (dir_fd == -1) {
+		rc = -errno;
+		LOG_ERROR("dir %s open failed: %s\n", file_path, strerror(-rc));
+		return rc;
+	}
 
-		snprintf(file_path, PATH_MAX, "/sys/bus/dsa/devices/dsa%d", dsa_id);
+	w->dsa_gencap = dto_get_param_ullong(dir_fd, "gen_cap", &rc);
+	if (rc) {
+		close(dir_fd);
+		return rc;
+	}
 
-		dir_fd = open(file_path, O_PATH);
-		if (dir_fd == -1) {
-			LOG_ERROR("dir %s open failed: %s\n", file_path, strerror(errno));
-			rc = -errno;
-			goto fail_wq;
-		}
-
-		wqs[num_wqs].dsa_gencap = dto_get_param_ullong(dir_fd, "gen_cap", &rc);
-		if (rc) {
-			close(dir_fd);
-			goto fail_wq;
-		}
-
+	w->numa_node = -1;
 #ifdef DTO_NUMA_SUPPORT
-		const int dev_numa_node = (int)dto_get_param_ullong(dir_fd, "numa_node", &rc);
-		if (rc) {
-			close(dir_fd);
-			goto fail_wq;
-		}
+	w->numa_node = (int)dto_get_param_ullong(dir_fd, "numa_node", &rc);
+	if (rc) {
+		close(dir_fd);
+		return rc;
+	}
 #endif
 
+	close(dir_fd);
+
+	snprintf(file_path, PATH_MAX, "/sys/bus/dsa/devices/%s", wq);
+
+	dir_fd = open(file_path, O_PATH);
+	if (dir_fd == -1) {
+		rc = -errno;
+		LOG_ERROR("dir %s open failed: %s\n", file_path, strerror(-rc));
+		return rc;
+	}
+
+	w->max_transfer_size = dto_get_param_ullong(dir_fd, "max_transfer_size", &rc);
+	if (rc) {
 		close(dir_fd);
+		return rc;
+	}
 
-		snprintf(file_path, PATH_MAX, "/sys/bus/dsa/devices/%s", wq);
-
-		dir_fd = open(file_path, O_PATH);
-		if (dir_fd == -1) {
-			LOG_ERROR("dir %s open failed: %s\n", file_path, strerror(errno));
-			rc = -errno;
-			goto fail_wq;
-		}
-
-		wqs[num_wqs].max_transfer_size = dto_get_param_ullong(dir_fd, "max_transfer_size", &rc);
-		if (rc) {
-			close(dir_fd);
-			goto fail_wq;
-		}
-
-		wqs[num_wqs].max_batch_size = dto_get_param_ullong(dir_fd, "max_batch_size", &rc);
-		if (rc) {
-			close(dir_fd);
-			goto fail_wq;
-		}
-
-		/* Not fatal when the attribute cannot be read: assume the
-		 * queue has no block-on-fault and never set the flag. */
-		wqs[num_wqs].block_on_fault =
-			dto_get_param_ullong(dir_fd, "block_on_fault", &rc) == 1 && !rc;
-		rc = 0;
-
-		dto_get_param_string(dir_fd, "mode", wq_mode);
-
-		if (wq_mode[0] == '\0') {
-			close(dir_fd);
-			rc = -ENOTSUP;
-			goto fail_wq;
-		}
-
-		if (strcmp(wq_mode, "shared") != 0) {
-			continue;
-		}
-
-		wqs[num_wqs].wq_size = dto_get_param_ullong(dir_fd, "size", &rc);
+	w->max_batch_size = dto_get_param_ullong(dir_fd, "max_batch_size", &rc);
+	if (rc) {
 		close(dir_fd);
+		return rc;
+	}
 
-		if (rc)
-			goto fail_wq;
+	/* Not fatal when the attribute cannot be read: assume the
+	 * queue has no block-on-fault and never set the flag. */
+	w->block_on_fault =
+		dto_get_param_ullong(dir_fd, "block_on_fault", &rc) == 1 && !rc;
+	rc = 0;
 
-		snprintf(wqs[num_wqs].wq_path, PATH_MAX, "/dev/dsa/%s", wq);
+	dto_get_param_string(dir_fd, "mode", wq_mode);
 
-		// open DSA WQ
-		wqs[num_wqs].wq_fd = open(wqs[num_wqs].wq_path, O_RDWR);
-		if (wqs[num_wqs].wq_fd < 0) {
-			LOG_ERROR("DSA WQ %s open error: %s\n", wqs[num_wqs].wq_path, strerror(errno));
-			rc = -errno;
-			goto fail_wq;
+	if (wq_mode[0] == '\0') {
+		close(dir_fd);
+		return -ENOTSUP;
+	}
+
+	if (strcmp(wq_mode, "shared") != 0) {
+		close(dir_fd);
+		return 1;
+	}
+
+	w->wq_size = dto_get_param_ullong(dir_fd, "size", &rc);
+	close(dir_fd);
+
+	if (rc)
+		return rc;
+
+	snprintf(w->wq_path, PATH_MAX, "/dev/dsa/%s", wq);
+
+	// open DSA WQ
+	w->wq_fd = open(w->wq_path, O_RDWR);
+	if (w->wq_fd < 0) {
+		rc = -errno;
+		LOG_ERROR("DSA WQ %s open error: %s\n", w->wq_path, strerror(-rc));
+		return rc;
+	}
+
+	// map DSA WQ portal
+	w->wq_portal = mmap(NULL, 0x1000, PROT_WRITE, MAP_SHARED | MAP_POPULATE,
+			w->wq_fd, 0);
+
+	if (w->wq_portal == MAP_FAILED) {
+		/* In case the driver doesn't support mmap, test if it
+		 * supports write system call for work submission, and
+		 * if yes, fallback to using write syscall.
+		 */
+
+		rc = -errno;
+		if (test_write_syscall(w))
+			w->wq_mmapped = false;
+		else {
+			LOG_ERROR("mmap error for DSA wq: %s, error: %s\n", w->wq_path, strerror(-rc));
+			close(w->wq_fd);
+			return rc;
 		}
+	} else {
+		w->wq_mmapped = true;
+		close(w->wq_fd);
+	}
 
-		// map DSA WQ portal
-		wqs[num_wqs].wq_portal = mmap(NULL, 0x1000, PROT_WRITE, MAP_SHARED | MAP_POPULATE,
-				wqs[num_wqs].wq_fd, 0);
+	return 0;
+}
 
-		if (wqs[num_wqs].wq_portal == MAP_FAILED) {
-			/* In case the driver doesn't support mmap, test if it
-			 * supports write system call for work submission, and
-			 * if yes, fallback to using write syscall.
-			 */
+static int dsa_init_from_wq_list(char *wq_list)
+{
+	char *wq;
+	int rc;
 
-			rc = -errno;
-			if (test_write_syscall(&wqs[num_wqs]))
-				wqs[num_wqs].wq_mmapped = false;
-			else {
-				LOG_ERROR("mmap error for DSA wq: %s, error: %s\n", wqs[num_wqs].wq_path, strerror(errno));
-				goto fail_wq;
-			}
-		} else {
-			wqs[num_wqs].wq_mmapped = true;
-			close(wqs[num_wqs].wq_fd);
-		}
+	num_wqs = 0;
+
+	for (wq = strtok(wq_list, ";"); wq != NULL && num_wqs < MAX_WQS;
+	     wq = strtok(NULL, ";")) {
+		rc = open_named_wq(wq, &wqs[num_wqs]);
+		if (rc < 0)
+			goto fail_wq;
+		if (rc > 0)
+			continue;	/* not a shared work queue */
 
 #ifdef DTO_NUMA_SUPPORT
 		if (is_numa_aware) {
-			struct dto_device* dev = get_dto_device(dev_numa_node);
+			struct dto_device* dev = get_dto_device(devices, wqs[num_wqs].numa_node);
 			if (dev != NULL &&
 				dev->num_wqs < MAX_WQS) {
 				dev->wqs[dev->num_wqs++] = &wqs[num_wqs];
@@ -1085,10 +1123,6 @@ static int dsa_init_from_wq_list(char *wq_list)
 #endif
 
 		++num_wqs;
-		if (num_wqs == MAX_WQS)
-			break;
-
-		wq = strtok(NULL, ";");
 	}
 
 	if (num_wqs == 0) {
@@ -1098,7 +1132,7 @@ static int dsa_init_from_wq_list(char *wq_list)
 
 #ifdef DTO_NUMA_SUPPORT
 	if (is_numa_aware) {
-		correct_devices_list();
+		correct_devices_list(devices);
 	}
 #endif
 
@@ -1110,17 +1144,117 @@ fail_wq:
 	num_wqs = 0;
 
 #ifdef DTO_NUMA_SUPPORT
-	cleanup_devices();
+	cleanup_devices(devices);
 #endif
 
 fail:
 	return rc;
 }
 
+/* Whether the ';'-separated list names the work queue. */
+static bool wq_list_has(const char *list, const char *name)
+{
+	const size_t len = strlen(name);
+
+	while (*list != '\0') {
+		const char *end = strchr(list, ';');
+		const size_t n = end ? (size_t)(end - list) : strlen(list);
+
+		if (n == len && strncmp(list, name, len) == 0)
+			return true;
+		list += n + (end != NULL);
+	}
+	return false;
+}
+
+/* Forget the work queues of spread batches (they are closed with the rest). */
+static void dsa_reset_bulk(void)
+{
+#ifdef DTO_NUMA_SUPPORT
+	/* without a set of their own these are the entries of devices[] */
+	if (bulk_separate)
+		cleanup_devices(bulk_devices);
+	for (int i = 0; i < MAX_NUMA_NODES; i++)
+		bulk_devices[i] = NULL;
+#endif
+	num_bulk_wqs = 0;
+	bulk_separate = false;
+}
+
+/* DTO_BULK_WQ_LIST: work queues that spread batches and split copies use in
+ * place of the others, so that a large copy does not occupy the engines the
+ * other operations wait for. A work queue that is in the other set as well
+ * is the same one for both. One that cannot be used is left out, and without
+ * any, spread batches use the other set as they do when the list is not
+ * given. Call with the other set open. */
+static void dsa_init_bulk(char *bulk_list)
+{
+	char *name;
+
+	dsa_reset_bulk();
+	num_open_wqs = num_wqs;
+
+	for (name = strtok(bulk_list, ";"); name != NULL && num_bulk_wqs < MAX_WQS;
+	     name = strtok(NULL, ";")) {
+		struct dto_wq *w = NULL;
+		char path[PATH_MAX];
+
+		snprintf(path, PATH_MAX, "/dev/dsa/%s", name);
+		for (int i = 0; i < num_open_wqs && w == NULL; i++) {
+			if (strcmp(wqs[i].wq_path, path) == 0)
+				w = &wqs[i];
+		}
+		if (w == NULL) {
+			int rc;
+
+			if (num_open_wqs == MAX_WQS) {
+				LOG_ERROR("DTO_BULK_WQ_LIST: %s is left out, DTO opens %d work queues at most\n",
+					  name, MAX_WQS);
+				continue;
+			}
+			rc = open_named_wq(name, &wqs[num_open_wqs]);
+			if (rc != 0) {
+				LOG_ERROR("DTO_BULK_WQ_LIST: cannot use %s (%s), it is left out\n",
+					  name, rc > 0 ? "not a shared work queue" : strerror(-rc));
+				continue;
+			}
+			w = &wqs[num_open_wqs++];
+		}
+		bulk_wqs[num_bulk_wqs++] = w;
+	}
+
+	if (num_bulk_wqs == 0) {
+		if (bulk_list[0] != '\0')
+			LOG_ERROR("DTO_BULK_WQ_LIST names no usable work queue: spread batches "
+				  "and split copies use the other work queues\n");
+		for (int i = 0; i < num_wqs; i++)
+			bulk_wqs[i] = &wqs[i];
+		num_bulk_wqs = num_wqs;
+#ifdef DTO_NUMA_SUPPORT
+		for (int i = 0; i < MAX_NUMA_NODES; i++)
+			bulk_devices[i] = devices[i];
+#endif
+		return;
+	}
+
+	bulk_separate = true;
+#ifdef DTO_NUMA_SUPPORT
+	for (int i = 0; is_numa_aware && i < num_bulk_wqs; i++) {
+		struct dto_device *dev = get_dto_device(bulk_devices,
+							bulk_wqs[i]->numa_node);
+
+		if (dev != NULL && dev->num_wqs < MAX_WQS)
+			dev->wqs[dev->num_wqs++] = bulk_wqs[i];
+	}
+	correct_devices_list(bulk_devices);
+#endif
+}
+
 #ifdef DTO_ACCEL_CONFIG_SUPPORT
-static int dsa_init_from_accfg(void)
+static int dsa_init_from_accfg(const char *bulk_list)
 {
 	int used_devids[MAX_WQS];
+	int kept_for_bulk = 0;
 	struct accfg_device *device;
 	struct accfg_wq *wq;
 	struct accfg_ctx *dto_ctx = NULL;
@@ -1135,6 +1269,7 @@ static int dsa_init_from_accfg(void)
 	rc = accfg_new(&dto_ctx);
 	if (rc < 0)
 		return rc;
+discover:
 	num_wqs = 0;
 
 	accfg_device_foreach(dto_ctx, device) {
@@ -1159,9 +1294,10 @@ static int dsa_init_from_accfg(void)
 #ifdef DTO_NUMA_SUPPORT
 		struct dto_device* dev = NULL;
 
+		const int dev_numa_node = accfg_device_get_numa_node(device);
+
 		if (is_numa_aware) {
-			const int dev_numa_node = accfg_device_get_numa_node(device);
-			dev = get_dto_device(dev_numa_node);
+			dev = get_dto_device(devices, dev_numa_node);
 		}
 #endif
 
@@ -1185,6 +1321,13 @@ static int dsa_init_from_accfg(void)
 			if (mode != ACCFG_WQ_SHARED)
 				continue;
 
+			/* DTO_BULK_WQ_LIST keeps this one for spread batches */
+			if (bulk_list != NULL &&
+			    wq_list_has(bulk_list, accfg_wq_get_devname(wq))) {
+				kept_for_bulk++;
+				continue;
+			}
+
 			wqs[num_wqs].wq_size = accfg_wq_get_size(wq);
 			wqs[num_wqs].max_transfer_size = accfg_wq_get_max_transfer_size(wq);
 			wqs[num_wqs].max_batch_size = accfg_wq_get_max_batch_size(wq);
@@ -1196,6 +1339,7 @@ static int dsa_init_from_accfg(void)
 			used_devids[num_wqs] = accfg_device_get_id(device);
 
 #ifdef DTO_NUMA_SUPPORT
+			wqs[num_wqs].numa_node = dev_numa_node;
 			if (is_numa_aware &&
 				dev != NULL &&
 				dev->num_wqs < MAX_WQS) {
@@ -1208,6 +1352,14 @@ static int dsa_init_from_accfg(void)
 
 		if (num_wqs == MAX_WQS)
 			break;
+	}
+
+	if (num_wqs == 0 && kept_for_bulk > 0) {
+		LOG_ERROR("Every work queue found is in DTO_BULK_WQ_LIST: "
+			  "the other operations use them as well\n");
+		bulk_list = NULL;
+		kept_for_bulk = 0;
+		goto discover;
 	}
 
 	if (num_wqs == 0) {
@@ -1255,7 +1407,7 @@ static int dsa_init_from_accfg(void)
 
 #ifdef DTO_NUMA_SUPPORT
 	if (is_numa_aware) {
-		correct_devices_list();
+		correct_devices_list(devices);
 	}
 #endif
 
@@ -1268,7 +1420,7 @@ fail_wq:
 	num_wqs = 0;
 
 #ifdef DTO_NUMA_SUPPORT
-	cleanup_devices();
+	cleanup_devices(devices);
 #endif
 fail:
 	accfg_unref(dto_ctx);
@@ -1282,6 +1434,8 @@ static int dsa_init(void)
 	unsigned int leaf, waitpkg;
 	const char *env_str;
 	char wq_list[256];
+	char bulk_list[256] = "";
+	int rc;
 
 	/* detect waitpkg support: CPUID.(EAX=7,ECX=0):ECX bit 5 */
 	leaf = 0;
@@ -1321,22 +1475,32 @@ static int dsa_init(void)
                 }
 	}
 
+	dsa_reset_bulk();
+	num_open_wqs = 0;
+	env_str = getenv("DTO_BULK_WQ_LIST");
+	if (env_str != NULL)
+		strncpy(bulk_list, env_str, sizeof(bulk_list) - 1);
+
 	env_str = getenv("DTO_WQ_LIST");
 	if (env_str == NULL) {
 #ifdef DTO_ACCEL_CONFIG_SUPPORT
-		return dsa_init_from_accfg();
+		rc = dsa_init_from_accfg(bulk_list);
 #else
 		LOG_ERROR("DTO_WQ_LIST environment variable must be set when accel-config support is disabled.\n");
 		LOG_ERROR("Example: export DTO_WQ_LIST=\"wq0.0;wq1.0\"\n");
-		return -EINVAL;
+		rc = -EINVAL;
 #endif
+	} else {
+		strncpy(wq_list, env_str, sizeof(wq_list) - 1);
+		/* ensure wq_list is null terminated */
+		wq_list[sizeof(wq_list) - 1] = '\0';
+
+		rc = dsa_init_from_wq_list(wq_list);
 	}
 
-	strncpy(wq_list, env_str, sizeof(wq_list) - 1);
-	/* ensure wq_list is null terminated */
-	wq_list[sizeof(wq_list) - 1] = '\0';
-
-	return dsa_init_from_wq_list(wq_list);
+	if (rc == 0)
+		dsa_init_bulk(bulk_list);
+	return rc;
 }
 
 static int init_dto(void)
@@ -1625,6 +1789,11 @@ static int init_dto(void)
 				LOG_TRACE("[%d] wq_path: %s, wq_size: %d, dsa_cap: %lx, block_on_fault: %d\n", i,
 					wqs[i].wq_path, wqs[i].wq_size, wqs[i].dsa_gencap,
 					wqs[i].block_on_fault);
+			/* DTO_BULK_WQ_LIST: where spread batches and split copies go */
+			for (int i = 0; bulk_separate && i < num_bulk_wqs; i++)
+				LOG_TRACE("bulk[%d] wq_path: %s, wq_size: %d, dsa_cap: %lx, block_on_fault: %d\n", i,
+					bulk_wqs[i]->wq_path, bulk_wqs[i]->wq_size, bulk_wqs[i]->dsa_gencap,
+					bulk_wqs[i]->block_on_fault);
 		}
 		dto_initialized = 1;
 
@@ -1637,7 +1806,7 @@ static int init_dto(void)
 static void cleanup_dto(void)
 {
 	// unmap and close wq portal
-	for (int i = 0; i < num_wqs; i++) {
+	for (int i = 0; i < num_open_wqs; i++) {
 		if (wqs[i].wq_mmapped) {
 			munmap(wqs[i].wq_portal, 0x1000);
 			wqs[i].wq_mmapped = false;
@@ -1655,8 +1824,9 @@ static void cleanup_dto(void)
 		stats_fd = -1;
 	}
 
+	dsa_reset_bulk();
 #ifdef DTO_NUMA_SUPPORT
-	cleanup_devices();
+	cleanup_devices(devices);
 #endif
 }
 
@@ -1698,6 +1868,39 @@ static __always_inline  struct dto_wq *get_wq(void* buf)
 	if (wq == NULL) {
 		wq = &wqs[thread_wq_rr() % num_wqs];
 	}
+
+	return wq;
+}
+
+/* The work queue for the next run of a spread batch: get_wq among the work
+ * queues of DTO_BULK_WQ_LIST. The thread keeps a position of its own for
+ * them, so that its other submits do not decide where its next spread batch
+ * starts. */
+static __always_inline struct dto_wq *get_bulk_wq(void *buf)
+{
+	struct dto_wq *wq = NULL;
+
+	if (unlikely(!thr_bulk_rr_set)) {
+		thr_bulk_rr = atomic_fetch_add_explicit(&next_thread_wq, 1,
+							memory_order_relaxed);
+		thr_bulk_rr_set = true;
+	}
+
+#ifdef DTO_NUMA_SUPPORT
+	if (is_numa_aware) {
+		const int numa_node = get_numa_node(buf);
+
+		if (numa_node >= 0 && numa_node < MAX_NUMA_NODES) {
+			struct dto_device *dev = bulk_devices[numa_node];
+
+			if (dev != NULL && dev->num_wqs > 0)
+				wq = dev->wqs[thr_bulk_rr++ % dev->num_wqs];
+		}
+	}
+#endif
+
+	if (wq == NULL)
+		wq = bulk_wqs[thr_bulk_rr++ % num_bulk_wqs];
 
 	return wq;
 }
@@ -2637,13 +2840,50 @@ struct dto_batch {
 	int cap;
 	int count;
 	_Atomic int state;
+	/* Submitted with dto_batch_submit_spread: every operation is a
+	 * descriptor of its own and completes on its own record. */
+	bool spread;
+	/* spread: the operations before this index have completed */
+	_Atomic int scan;
 };
 
 /* The record that completes the batch: the Batch descriptor's, or for a
- * single operation, sent as a plain descriptor, that operation's own. */
+ * single operation, sent as a plain descriptor, that operation's own. Not
+ * for a spread batch, which has a record per operation. */
 static __always_inline volatile uint8_t *batch_status(dto_batch *b)
 {
 	return b->count == 1 ? &b->comps[0].status : &b->comp.status;
+}
+
+/* Spread batch: the index of the first operation the device has not
+ * finished, b->count when there is none. Operations complete in any order,
+ * so this only moves past a prefix; the cached position spares later calls
+ * the records already seen. Safe from several threads: the position only
+ * grows, and a stale one costs a rescan. */
+static int spread_first_pending(dto_batch *b)
+{
+	int i = atomic_load_explicit(&b->scan, memory_order_relaxed);
+	const int start = i;
+
+	while (i < b->count &&
+	       __atomic_load_n((const uint8_t *)&b->comps[i].status,
+			       __ATOMIC_ACQUIRE) != 0)
+		i++;
+	if (i != start)
+		atomic_store_explicit(&b->scan, i, memory_order_relaxed);
+	return i;
+}
+
+/* Wait until the device has finished with everything it was given. */
+static void batch_wait_device(dto_batch *b)
+{
+	if (!b->spread) {
+		dsa_wait_no_adjust(batch_status(b));
+		return;
+	}
+	for (int i = spread_first_pending(b); i < b->count;
+	     i = spread_first_pending(b))
+		dsa_wait_no_adjust(&b->comps[i].status);
 }
 
 /* Wait out a batch the device may still be writing to. */
@@ -2651,7 +2891,7 @@ static void batch_quiesce(dto_batch *b)
 {
 	if (atomic_load_explicit(&b->state, memory_order_acquire) ==
 	    BATCH_SUBMITTED)
-		dsa_wait_no_adjust(batch_status(b));
+		batch_wait_device(b);
 	while (atomic_load_explicit(&b->state, memory_order_acquire) ==
 	       BATCH_REPAIRING)
 		_mm_pause();
@@ -2699,6 +2939,8 @@ void dto_batch_reset(dto_batch *b)
 	batch_quiesce(b);
 	b->count = 0;
 	b->hint = NULL;
+	b->spread = false;
+	atomic_store_explicit(&b->scan, 0, memory_order_relaxed);
 	atomic_store_explicit(&b->state, BATCH_BUILDING, memory_order_relaxed);
 }
 
@@ -2904,6 +3146,120 @@ int dto_batch_submit(dto_batch *b)
 	return DTO_ASYNC_SUBMITTED;
 }
 
+/* Mark operations [first, last) of a spread batch as never given to the
+ * device. The status is one the device does not write, so the poll redoes
+ * them on the CPU like any operation the device did not finish. */
+static void spread_mark_unsubmitted(dto_batch *b, int first, int last)
+{
+	for (int i = first; i < last; i++)
+		__atomic_store_n((uint8_t *)&b->comps[i].status,
+				 DTO_BATCH_NOT_SUBMITTED, __ATOMIC_RELEASE);
+}
+
+/* Give descriptors [first, last) to one work queue. Through a mapped portal
+ * that is an ENQCMD each. Through write() the whole run goes in one call:
+ * the driver takes as many descriptors as the buffer holds and says how many
+ * it accepted. Returns how many the queue took; they are the first ones. */
+static int spread_submit_run(dto_batch *b, struct dto_wq *wq, int first,
+			     int last)
+{
+	int i = first;
+
+	if (wq->wq_mmapped) {
+		for (; i < last; i++) {
+			if (async_submit(wq, &b->descs[i],
+					 BATCH_SUBMIT_RETRIES) != DTO_ASYNC_SUBMITTED)
+				break;
+		}
+		return i - first;
+	}
+
+	__builtin_ia32_sfence();
+	for (int attempt = 0; i < last && attempt < BATCH_SUBMIT_RETRIES;
+	     attempt++) {
+		ssize_t done = write(wq->wq_fd, &b->descs[i],
+				     sizeof(struct dsa_hw_desc) * (size_t)(last - i));
+
+		if (done > 0) {
+			i += (int)(done / (ssize_t)sizeof(struct dsa_hw_desc));
+			attempt = -1;	/* progress: the retries are per stall */
+		} else if (done == 0 || errno != EAGAIN) {
+			break;
+		} else {
+			_mm_pause();
+		}
+	}
+	return i - first;
+}
+
+__attribute__((visibility("default")))
+int dto_batch_submit_spread(dto_batch *b)
+{
+	int runs, taken = 0;
+
+	if (atomic_load_explicit(&b->state, memory_order_relaxed) !=
+	    BATCH_BUILDING)
+		return DTO_ASYNC_FALLBACK;
+	if (b->count == 0) {
+		atomic_store_explicit(&b->state, BATCH_DONE,
+				      memory_order_release);
+		return DTO_ASYNC_SUBMITTED;
+	}
+	if (!dto_initialized || use_std_lib_calls || num_bulk_wqs == 0)
+		return DTO_ASYNC_FALLBACK;
+
+	/* One run of consecutive operations per work queue, so that a queue
+	 * fed through write() gets its share in one call. */
+	runs = b->count < num_bulk_wqs ? b->count : num_bulk_wqs;
+	for (int r = 0; r < runs; r++) {
+		const int first = (int)((long)b->count * r / runs);
+		const int last = (int)((long)b->count * (r + 1) / runs);
+		const struct dsa_hw_desc *head = &b->descs[first];
+		struct dto_wq *wq = get_bulk_wq((void *)(uintptr_t)(head->dst_addr ?
+				head->dst_addr : head->src_addr));
+		int i = first;
+
+		if (unlikely(wq == NULL)) {
+			spread_mark_unsubmitted(b, first, last);
+			continue;
+		}
+		while (i < last) {
+			int end = i, got;
+
+			/* the operations this queue can take, up to the
+			 * first one that is too large for it */
+			while (end < last &&
+			       b->descs[end].xfer_size <= wq->max_transfer_size) {
+				struct dsa_hw_desc *d = &b->descs[end];
+
+				if (!(wq->dsa_gencap & GENCAP_CC_MEMORY))
+					d->flags &= ~IDXD_OP_FLAG_CC;
+				if (!wq->block_on_fault)
+					d->flags &= ~IDXD_OP_FLAG_BOF;
+				b->comps[end].status = 0;
+				end++;
+			}
+			got = end > i ? spread_submit_run(b, wq, i, end) : 0;
+			taken += got;
+			if (i + got < end) {
+				/* the queue stopped taking them: it is full */
+				spread_mark_unsubmitted(b, i + got, last);
+				break;
+			}
+			if (end < last)
+				spread_mark_unsubmitted(b, end, end + 1);
+			i = end + (end < last);
+		}
+	}
+	if (taken == 0)
+		return DTO_ASYNC_FALLBACK;	/* still building: nothing is in flight */
+
+	b->spread = true;
+	atomic_store_explicit(&b->scan, 0, memory_order_relaxed);
+	atomic_store_explicit(&b->state, BATCH_SUBMITTED, memory_order_release);
+	return DTO_ASYNC_SUBMITTED;
+}
+
 /* Fill n bytes with the 8-byte pattern, as Memory Fill does. */
 static void cpu_fill(void *dst, uint64_t pattern, size_t n)
 {
@@ -3022,6 +3378,31 @@ int dto_batch_poll(dto_batch *b)
 	if (state == BATCH_REPAIRING)
 		return DTO_ASYNC_PENDING;
 
+	if (b->spread) {
+		if (spread_first_pending(b) < b->count)
+			return DTO_ASYNC_PENDING;
+		/* Every record is in. One poller looks through them and redoes
+		 * what the device did not do; the others see PENDING meanwhile. */
+		if (!atomic_compare_exchange_strong(&b->state, &state,
+						    BATCH_REPAIRING))
+			return state == BATCH_DONE ? DTO_ASYNC_DONE :
+						     DTO_ASYNC_PENDING;
+		for (int i = 0; i < b->count; i++) {
+			status = b->comps[i].status & DSA_COMP_STATUS_MASK;
+			if (status != DSA_COMP_SUCCESS &&
+			    status != DTO_BATCH_NOT_SUBMITTED) {
+				async_log_failure(b->comps[i].status,
+						  b->descs[i].opcode,
+						  b->descs[i].xfer_size);
+				break;
+			}
+		}
+		batch_repair(b);
+		atomic_store_explicit(&b->state, BATCH_DONE,
+				      memory_order_release);
+		return DTO_ASYNC_DONE;
+	}
+
 	status = __atomic_load_n(batch_status(b), __ATOMIC_ACQUIRE);
 	if (status == 0)
 		return DTO_ASYNC_PENDING;
@@ -3045,7 +3426,7 @@ void dto_batch_wait(dto_batch *b)
 	if (atomic_load_explicit(&b->state, memory_order_acquire) !=
 	    BATCH_SUBMITTED)
 		return;
-	dsa_wait_no_adjust(batch_status(b));
+	batch_wait_device(b);
 	atomic_thread_fence(memory_order_acquire);
 }
 
@@ -3095,4 +3476,77 @@ int dto_submit_batch_copy(dto_batch *b, void **dst, void **src,
 			return DTO_ASYNC_FALLBACK;
 	}
 	return dto_batch_submit(b);
+}
+
+__attribute__((visibility("default")))
+size_t dto_max_transfer_size(void)
+{
+	size_t max = 0;
+
+	if (!dto_initialized || use_std_lib_calls)
+		return 0;
+	for (int i = 0; i < num_bulk_wqs; i++) {
+		if (max == 0 || bulk_wqs[i]->max_transfer_size < max)
+			max = bulk_wqs[i]->max_transfer_size;
+	}
+	return max;
+}
+
+/* Chunk size dto_submit_memcpy_split picks when the caller leaves it to DTO:
+ * small enough that one descriptor does not hold an engine for long, large
+ * enough that a region of a few hundred MB is a handful of descriptors. */
+#define SPLIT_DEFAULT_CHUNK ((size_t)16 << 20)
+#define SPLIT_MIN_CHUNK ((size_t)64 << 10)
+
+__attribute__((visibility("default")))
+int dto_submit_memcpy_split(dto_batch *b, void *dst, const void *src, size_t n,
+			    size_t chunk, unsigned int flags)
+{
+	const uintptr_t d = (uintptr_t)dst, s = (uintptr_t)src;
+	const size_t max = dto_max_transfer_size();
+	const bool pick = chunk == 0;
+	size_t count;
+
+	if (n == 0 || max == 0)
+		return DTO_ASYNC_FALLBACK;
+	/* the parts are copied in any order and at the same time */
+	if (d < s + n && s < d + n)
+		return DTO_ASYNC_FALLBACK;
+
+	if (pick) {
+		chunk = SPLIT_DEFAULT_CHUNK;
+		/* a part for every work queue, while the parts stay worth
+		 * a descriptor each */
+		if (n / chunk < num_bulk_wqs)
+			chunk = (n + num_bulk_wqs - 1) / num_bulk_wqs;
+		if (chunk < SPLIT_MIN_CHUNK)
+			chunk = SPLIT_MIN_CHUNK;
+	}
+	if (chunk > max)
+		chunk = max;
+	if (pick && (n + chunk - 1) / chunk > (size_t)b->cap) {
+		/* fewer, larger parts, if the queues allow them */
+		chunk = (n + (size_t)b->cap - 1) / (size_t)b->cap;
+		if (chunk > max)
+			return DTO_ASYNC_FALLBACK;
+	}
+	/* whole pages: when the buffers are page aligned, no two parts then
+	 * touch the same page */
+	if (chunk > 4096 && (chunk & 4095) != 0)
+		chunk = pick && ((chunk + 4095) & ~(size_t)4095) <= max ?
+			(chunk + 4095) & ~(size_t)4095 : chunk & ~(size_t)4095;
+	count = (n + chunk - 1) / chunk;
+	if (count > (size_t)b->cap)
+		return DTO_ASYNC_FALLBACK;
+
+	dto_batch_reset(b);
+	for (size_t off = 0; off < n; off += chunk) {
+		const size_t len = n - off < chunk ? n - off : chunk;
+
+		if (dto_batch_add_memmove(b, (uint8_t *)dst + off,
+					  (const uint8_t *)src + off, len,
+					  flags) < 0)
+			return DTO_ASYNC_FALLBACK;
+	}
+	return dto_batch_submit_spread(b);
 }

@@ -36,12 +36,13 @@
 #define EXIT_CANNOT_INVOKE	126
 #define EXIT_ENOENT		127
 
-/* libdto copies DTO_WQ_LIST into a buffer of this size */
+/* libdto copies DTO_WQ_LIST and DTO_BULK_WQ_LIST into buffers of this size */
 #define WQ_LIST_MAX		256
 
 /* argp option keys for the long-only options (no short equivalents) */
 enum {
 	OPT_UMWAIT_DELAY = 0x100,
+	OPT_BULK_WQ_LIST,
 	OPT_OVERLAPPING_MEMMOVE,
 	OPT_LOG_FILE,
 	OPT_LOG_LEVEL,
@@ -72,6 +73,7 @@ struct opts {
 	const char *cpu_fraction;
 	const char *numa_aware;
 	const char *wq_list;
+	const char *bulk_wq_list;
 	const char *umwait_delay;
 	const char *overlapping_memmove; /* "0" or "1" after validation */
 	const char *log_file;
@@ -140,6 +142,12 @@ static struct argp_option dtoctl_options[] = {
 	 .arg = "LIST",
 	 .doc = "Semicolon-separated list of DSA WQs to use, e.g. \"wq0.0;wq2.0\" "
 		"(sets DTO_WQ_LIST; default: auto-discover all WQs)"},
+	{.name = "bulk-wq-list",
+	 .key = OPT_BULK_WQ_LIST,
+	 .arg = "LIST",
+	 .doc = "Semicolon-separated list of DSA WQs that only spread batches and "
+		"split copies use (sets DTO_BULK_WQ_LIST; default: the same WQs as "
+		"everything else)"},
 	{.name = "umwait-delay",
 	 .key = OPT_UMWAIT_DELAY,
 	 .arg = "CYCLES",
@@ -325,6 +333,12 @@ static error_t parse_option(int key, char *arg, struct argp_state *state)
 				   WQ_LIST_MAX - 1);
 		opts->wq_list = arg;
 		break;
+	case OPT_BULK_WQ_LIST:
+		if (*arg == '\0' || strlen(arg) >= WQ_LIST_MAX)
+			argp_error(state, "invalid bulk WQ list: must be 1 to %d characters",
+				   WQ_LIST_MAX - 1);
+		opts->bulk_wq_list = arg;
+		break;
 	case OPT_UMWAIT_DELAY:
 		/* libdto treats 0 as "use the default", so reject it */
 		if (!parse_ulong(arg, &val) || val == 0)
@@ -457,6 +471,8 @@ static void setup_dto_environ(struct opts *opts)
 		set_option_var("DTO_IS_NUMA_AWARE", opts->numa_aware);
 	if (opts->wq_list)
 		set_option_var("DTO_WQ_LIST", opts->wq_list);
+	if (opts->bulk_wq_list)
+		set_option_var("DTO_BULK_WQ_LIST", opts->bulk_wq_list);
 	if (opts->umwait_delay)
 		set_option_var("DTO_UMWAIT_DELAY", opts->umwait_delay);
 	if (opts->overlapping_memmove)

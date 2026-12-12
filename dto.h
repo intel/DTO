@@ -268,6 +268,69 @@ uint32_t dto_batch_crc(const dto_batch *b, int i);
 int dto_submit_batch_copy(dto_batch *b, void **dst, void **src,
 			  size_t *sizes, int count, unsigned int flags);
 
+/* ---- Spread batches and large copies ----
+ *
+ * These calls are meant for large copies, tens of MB and up.
+ *
+ * One engine works through the operations of a batch descriptor one after
+ * another, so a batch is no faster than its operations in a row.
+ * dto_batch_submit_spread submits the operations of a batch as descriptors
+ * of their own instead, spread over the work queues DTO uses: as many
+ * devices as there are work queues then work on them at once. Everything
+ * else is as for dto_batch_submit: one object to poll or wait on, results
+ * per operation, and operations the device did not finish redone on the CPU
+ * before dto_batch_poll returns DTO_ASYNC_DONE.
+ *
+ * A large copy occupies every engine behind the work queues it is spread
+ * over until it is done, and operations submitted to those work queues
+ * meanwhile wait for it. The environment variable DTO_BULK_WQ_LIST names
+ * work queues for spread batches alone: spread batches then use only those,
+ * and every other submit (and the interposed libc calls) only the work
+ * queues of DTO_WQ_LIST, or the ones DTO finds itself, without those of
+ * DTO_BULK_WQ_LIST. With the two sets in different groups of a device, each
+ * with engines of its own, small operations do not wait for a large copy. A
+ * work queue named in both lists is used by both. When every work queue DTO
+ * finds itself is in DTO_BULK_WQ_LIST, the other submits use those work
+ * queues as well. Without a usable work queue in DTO_BULK_WQ_LIST, spread
+ * batches use the same work queues as everything else.
+ *
+ * Each work queue gets a run of consecutive operations. On a work queue that
+ * takes descriptors through write() on its device file rather than through a
+ * mapped portal, the run goes in one call, so a spread batch costs one system
+ * call per work queue rather than one per operation. It needs neither the
+ * device's batch support nor the work queue's max_batch_size, and an
+ * operation larger than its work queue's maximum transfer size, or one its
+ * work queue has no room for, is left to the CPU like a failed one:
+ * dto_batch_status reports DTO_BATCH_NOT_SUBMITTED for it. Returns
+ * DTO_ASYNC_SUBMITTED, or DTO_ASYNC_FALLBACK when no operation could be given
+ * to a device: nothing is in flight then, and the caller does the operations
+ * on the CPU.
+ */
+#define DTO_BATCH_NOT_SUBMITTED 0x7f
+
+int dto_batch_submit_spread(dto_batch *b);
+
+/* The largest size one operation of a spread batch may have on every work
+ * queue such a batch uses (the smallest max_transfer_size among them: those
+ * of DTO_BULK_WQ_LIST when it is in use, all of DTO's otherwise), 0 when DTO
+ * is not offloading. */
+size_t dto_max_transfer_size(void);
+
+/* Copy n bytes from src to dst as several operations of at most chunk bytes
+ * each, submitted with dto_batch_submit_spread: for a copy that is larger
+ * than a work queue's maximum transfer size, or large enough to be worth
+ * several devices at once. It resets b first; poll or wait on b afterwards
+ * as for any batch.
+ *
+ * chunk 0 lets DTO choose (16 MB, fewer bytes when that would leave a work
+ * queue without a part, more when the batch's capacity requires it). A chunk
+ * larger than dto_max_transfer_size() is reduced to it. The buffers must not
+ * overlap: the parts are copied in any order. Returns as
+ * dto_batch_submit_spread; DTO_ASYNC_FALLBACK also when n is 0, the buffers
+ * overlap, or the copy needs more operations than the batch's capacity. */
+int dto_submit_memcpy_split(dto_batch *b, void *dst, const void *src, size_t n,
+			    size_t chunk, unsigned int flags);
+
 #ifdef __cplusplus
 }
 #endif

@@ -117,6 +117,14 @@ Offload tuning
     characters.  Required if DTO was built without accel-config support.
     Sets **DTO_WQ_LIST**.  Default: auto-discover all available WQs.
 
+\--bulk-wq-list=_LIST_
+:   Semicolon-separated list of DSA work queues that only spread batches and
+    split copies use (**dto_batch_submit_spread**, **dto_submit_memcpy_split**),
+    e.g. "wq0.1;wq2.1".  Everything else then uses only the other work queues:
+    those of **\--wq-list**, or the auto-discovered ones without these.  At
+    most 255 characters.  Sets **DTO_BULK_WQ_LIST**.  Default: one set of work
+    queues for everything.
+
 \--umwait-delay=_CYCLES_
 :   Delay in cycles for the umwait instruction, a positive number.  The
     maximum is in /sys/devices/system/cpu/umwait_control/max_time.  Sets
